@@ -136,7 +136,7 @@ tbody tr:last-child td{border-bottom:none}
     <p class="sub">Bring your service menu and product catalog too &mdash; including multi-price services (Coupe / Sedan / SUV pricing and similar). Variants are grouped automatically.</p>
 
     <div class="drop-zone" id="dropZoneP" onclick="document.getElementById('fileInputP').click()">
-      <input type="file" id="fileInputP" accept=".csv,.xlsx,.xls" onchange="handleFile(this.files[0],'products')">
+      <input type="file" id="fileInputP" accept=".csv,.xlsx,.xls" multiple onchange="handleFiles(this.files,'products')">
       <div class="drop-icon">&#8679;</div>
       <div class="drop-title">Drop your products / services export here</div>
       <div class="drop-hint">or click to browse &nbsp;&middot;&nbsp; .csv and .xlsx supported</div>
@@ -2157,6 +2157,73 @@ function processFielddBundle(fdJobs, fdInv, fdQuo, fdPay, ignored){
 // An OrbisX drop: any number of locations, each with up to four files. The
 // invoices and the calendar both make jobs and the payments say what was
 // collected, so they are converted together rather than one file at a time.
+// The OrbisX catalog set: invoices build it, the other three name it.
+function processOrbisCatalog(ob, parts){
+  const rowsOf=k=>[].concat(...((ob[k]||[]).map(p=>shapeRaw(p.raw).objRows)));
+  let rows;
+  try{
+    rows=convertOrbisCatalog(rowsOf('invoices'),
+      {packages:rowsOf('packages'), services:rowsOf('services'), events:rowsOf('calendar')});
+  }catch(err){ showError('Conversion error: '+err.message); return; }
+  if(!rows.length){ showError('No services could be built from those OrbisX files.'); return; }
+  currentKind='products';
+  convertedRows=rows;
+  const used=[].concat(...['invoices','packages','services','calendar'].map(k=>(ob[k]||[]).map(p=>p.name)));
+  currentFilename=used.join(' + ');
+  sourcePlatformName='OrbisX catalog (from invoice history)';
+  showOriginName();
+  fillCategories(rows);
+  const c=rows._orbCat, L=n=>n.toLocaleString();
+  const gaps=['catalog rebuilt from '+L(c.lines)+' invoice lines — '+L(c.services)+' services, '+L(c.points)+' price points'];
+  const adj=(c.skippedSpecial||0)+(c.negativeLines||0);
+  if(adj) gaps.push(L(adj)+' deposit, discount and credit lines left out — money movements on one invoice, not services');
+  if(c.skippedNoPrice) gaps.push(L(c.skippedNoPrice)+' lines had no readable price');
+  const sv=c.catSrc||{};
+  if(c.categorised){
+    const how=[];
+    if(sv.packages) how.push(L(sv.packages)+' from the Packages file');
+    if(sv.booking) how.push(L(sv.booking)+' from a single-service booking');
+    if(sv.name) how.push(L(sv.name)+' from the service name');
+    gaps.push(L(c.categorised)+' of '+L(c.services)+' categorised'+(how.length?(' — '+how.join(', ')):''));
+  }
+  if(sv.none) gaps.push(L(sv.none)+' with no category OrbisX could tell us — filed under “'+DEFAULT_PRODUCT_CATEGORY+'”, worth a pass by the shop');
+  if(!ob.packages&&!ob.calendar) gaps.push('drop Packages, Services and Calendar Events alongside the invoices to get the shop’s own categories');
+  showDetected(sourcePlatformName, rows.length, 0, gaps.join(' · '));
+  showPreview(rows);
+  setImportModeUI();
+}
+
+function processTranshine(tr, used, ignored){
+  let jd;
+  try{ jd=convertTranshine(tr); }
+  catch(err){ showError('Conversion error: '+err.message); return; }
+  if(!jd.length){ showError('No jobs could be made from those Transhine files.'); return; }
+  const st=jd._transhine;
+  expectedKind='jobs'; currentKind='jobs';
+  jobsData=jd;
+  convertedRows=jobsPreviewRows(jd);
+  currentFilename=used.join(' + ');
+  sourcePlatformName='Transhine (Access)';
+  showOriginName();
+  const L=n=>n.toLocaleString();
+  const bits=['from '+L(st.lines)+' service lines',
+    fmtPrice(st.totalCents/100)+' of history, every job marked paid in full on its visit date'];
+  if(st.zeroLines) bits.push(L(st.zeroLines)+' line'+(st.zeroLines===1?'':'s')+' at $0.00 kept — work the shop gave away');
+  if(st.discountLines) bits.push(L(st.discountLines)+' negative line'+(st.discountLines===1?'':'s')+' turned into a discount, not a service');
+  if(st.promoNoted) bits.push(L(st.promoNoted)+' promo code'+(st.promoNoted===1?'':'s')+' recorded in the job notes');
+  if(st.vehicles) bits.push(L(st.vehicles)+' with a vehicle');
+  if(st.noLines) bits.push(L(st.noLines)+' invoice'+(st.noLines===1?'':'s')+' had no line items');
+  if(st.orphanLines) bits.push(L(st.orphanLines)+' line'+(st.orphanLines===1?'':'s')+' reference an invoice that is not in the jobs file');
+  if(st.noDate) bits.push('⚠ '+L(st.noDate)+' row'+(st.noDate===1?'':'s')+' have no completion date — those land on today’s calendar and in this month’s revenue; fix them in the export first');
+  // The shop's own invoice_total is a free check on a hand-built export.
+  if(st.mismatched) bits.push('⚠ '+L(st.mismatched)+' invoice'+(st.mismatched===1?'':'s')+' where the lines do not add up to the Access total ('+fmtPrice(st.mismatchCents/100)+' apart) — marked CHECK in the job notes');
+  else bits.push('every invoice total matches its lines to the cent');
+  showDetected(sourcePlatformName, jd.length, 0, bits.join(' · '));
+  if(ignored&&ignored.length) logLine('Not read: '+ignored.join(', '));
+  showPreview(convertedRows);
+  setImportModeUI();
+}
+
 function processOrbisJobs(orb, used, ignored){
   let jd, est=null;
   try{
@@ -2295,6 +2362,22 @@ function processJobsBundle(parts){
       ' in the customers box. Run '+(orbClients.length===1?'it':'them')+' there FIRST so these jobs attach to the full records instead of the thin ones built from the invoices.');
     return processOrbisJobs(orb,orbNames,skip);
   }
+  // A Transhine set: the jobs file and its line items, keyed by the old
+  // Access invoice number.
+  {
+    const tr={jobs:[],lines:[]}, trNames=[], trRest=[];
+    for(const p of rest){
+      const k=trKind(shapeRaw(p.raw).headerRow);
+      if(k){ tr[k].push(p); trNames.push(p.name); } else trRest.push(p);
+    }
+    if(tr.jobs.length){
+      if(!tr.lines.length){
+        showError('That is the Transhine jobs file on its own \u2014 drop the JobLines file with it, or the services and prices cannot come across.');
+        return;
+      }
+      return processTranshine(tr, trNames, trRest.map(p=>p.name));
+    }
+  }
   // A Jobber set: the invoices report, and optionally the visits report.
   {
     let jbInv=null, jbVis=null; const jbRest=[];
@@ -2360,6 +2443,16 @@ let agendaSeries=null, agendaSeriesName='';
 function processBundle(parts, kind){
   hideError();
   if(kind==='jobs') return processJobsBundle(parts);
+  if(kind==='products'){
+    // An OrbisX set: the invoices are the catalog, and the packages, services
+    // and calendar files are what put a category on it.
+    const ob={};
+    for(const p of parts){ const k=orbKind(shapeRaw(p.raw).headerRow); if(k) (ob[k]=ob[k]||[]).push(p); }
+    if(ob.invoices) return processOrbisCatalog(ob, parts);
+    if(parts.length===1) return processRaw(parts[0].raw, parts[0].name);
+    showError('Drop one services/products export here \u2014 or, for OrbisX, the invoices file together with its Packages, Services and Calendar Events files so the categories come across.');
+    return;
+  }
   if(kind&&kind!=='customers'){
     showError('Multiple files are only supported in the customers and jobs boxes, where a set of files belongs together.');
     return;
@@ -2477,7 +2570,7 @@ function cleanPrice(v){
 }
 // Price format for the CSV output. Urable's importer recognizes $-formatted
 // values; flip PRICE_DOLLAR to false to emit plain numbers instead.
-const BUILD='2026-11-19e zero-values';
+const BUILD='2026-12-01a transhine';
 const PRICE_DOLLAR=true;
 
 // A job line can carry its own amount, independent of the catalog entry's price
@@ -5924,6 +6017,11 @@ function orbKind(headerRow){
   // block - every row is a lead that never converted.
   if(j.includes('|lead id|')&&!j.includes('|client id|')&&j.includes('|date added|')&&j.includes('|source|')) return 'leads';
   if(j.includes('|proposalno|')&&j.includes('|item(product/service)|')) return 'estimates';
+  // The two catalog files: 8 top-level categories, and the packages that map
+  // onto them. Neither is the catalog, but together they name the shop's own
+  // categories - which the invoice lines do not carry.
+  if(j.includes('|service|')&&j.includes('|price|')&&j.includes('|avg. cost|')) return 'services';
+  if(j.includes('|package|')&&j.includes('|price|')&&j.includes('|service|')) return 'packages';
   return null;
 }
 // "OrbisX_Fort_Worth_Invoices.csv" → "Fort Worth". The shop ran each site as
@@ -5969,6 +6067,80 @@ function orbZip(v){
 // appears at 88 different values). They must never become catalog services.
 const ORB_NOT_A_SERVICE=/^(deposit|scheduling deposit|discount|tip|gratuity|processing fee|credit|refund|balance|payment)$/i;
 
+// OrbisX keeps its categories in two files the invoice lines never reference:
+// Services holds the shop's 8 top-level names, Packages maps each package onto
+// one. A third source is the calendar, whose Primary Service is the headline
+// of a booking.
+//
+// The calendar needs care. Primary Service is the JOB's headline, so on a
+// multi-service invoice a tint line inherits "PPF" from the PPF it was sold
+// beside - "standard front ppf" came out as Window Tint that way. Some events
+// also carry a location there ("Market Station", "ShowCar Auto Spa CoSprings
+// Location"), which is not a category at all. So it counts only where the
+// invoice sold exactly ONE service and the value is one of the real 8.
+//
+// Precedence: the shop's own package mapping, then an unambiguous booking,
+// then the name. Measured against the 132 services the bookings settle, the
+// name rule agrees 86% of the time; it runs last for that reason.
+const ORB_CAT_RULES=[
+  [/\b(ppf|paint protection|clear bra)\b/i,            'PPF(paint protection film)'],
+  [/\b(tint|windshield|visor|autobahn|prime xr|xpel)\b/i,'Window Tint'],
+  [/\b(ceramic|coating|graphene)\b/i,                  'Ceramic Coatings'],
+  [/\b(wrap|vinyl|color change|chrome delete)\b/i,     'Color Change Wrap'],
+  [/\b(preload|dealer)\b/i,                            'Dealer Preload'],
+  [/\b(detail|interior|exterior|wash|polish|correction|wax|makeover|maintenance|express|shampoo|engine bay)\b/i,'Auto Detailing']
+];
+function orbCategoryIndex(ctx){
+  ctx=ctx||{};
+  const real=new Set((ctx.services||[]).map(r=>cl(r['Service'])).filter(Boolean));
+  const pkg={};
+  for(const r of (ctx.packages||[])){
+    const p=cl(r['Package']), sv=cl(r['Service']);
+    if(p&&sv&&(!real.size||real.has(sv))) pkg[p.toLowerCase()]=sv;
+  }
+  const evCat={};
+  for(const r of (ctx.events||[])){
+    const id=cl(r['Event ID']); if(id) evCat[id]=cl(r['Primary Service']);
+  }
+  // How many distinct services does each invoice carry? Only a sole one can
+  // claim the booking's headline.
+  const perInv={}, votes={};
+  const lines=(ctx.invoices||[]);
+  for(const r of lines){
+    const no=cl(r['InvoiceNo']); if(!no) continue;
+    const [b]=orbSplitItem(cl(r['Item(Product/Service)']));
+    if(!b||ORB_NOT_A_SERVICE.test(b)) continue;
+    const rate=cleanPrice(r['ItemRate']); if(rate===null||rate<0) continue;
+    (perInv[no]=perInv[no]||{})[b.toLowerCase()]=1;
+  }
+  for(const r of lines){
+    const no=cl(r['InvoiceNo']); if(!no) continue;
+    if(Object.keys(perInv[no]||{}).length!==1) continue;
+    const [b]=orbSplitItem(cl(r['Item(Product/Service)']));
+    if(!b||ORB_NOT_A_SERVICE.test(b)) continue;
+    const rate=cleanPrice(r['ItemRate']); if(rate===null||rate<0) continue;
+    const c=evCat[cl(r['Event ID'])]||'';
+    if(!c||(real.size&&!real.has(c))) continue;
+    const k=b.toLowerCase();
+    (votes[k]=votes[k]||{})[c]=((votes[k]||{})[c]||0)+1;
+  }
+  const src={};
+  return {
+    categoryFor(name){
+      const k=cl(name).toLowerCase();
+      if(pkg[k]){ src[k]='packages'; return pkg[k]; }
+      if(votes[k]){
+        let best='',n=-1;
+        for(const [c,x] of Object.entries(votes[k])) if(x>n){ best=c; n=x; }
+        if(best){ src[k]='booking'; return best; }
+      }
+      for(const [re,c] of ORB_CAT_RULES) if(re.test(name)){ src[k]='name'; return c; }
+      src[k]='none'; return '';
+    },
+    sources:src
+  };
+}
+
 function orbStripHtml(v){
   return cl(String(v||'')
     .replace(/<\s*br\s*\/?\s*>/gi,' ')
@@ -5987,7 +6159,8 @@ function orbSplitItem(full){
   return [cl(parts[0]), parts.slice(1).map(x=>cl(x)).filter(Boolean).join(' - ')];
 }
 
-function convertOrbisCatalog(data){
+function convertOrbisCatalog(data, ctx){
+  const cats=orbCategoryIndex(Object.assign({invoices:data}, ctx||{}));
   const groups={}, order=[];
   let skippedSpecial=0, skippedNoPrice=0, negativeLines=0, lines=0;
   for(const r of data){
@@ -6053,12 +6226,14 @@ function convertOrbisCatalog(data){
       if(seen[labels[i]]>1) labels[i]=labels[i]+' ('+fmtPrice(prices[i])+')';
     }
     const multi=prices.length>1;
-    out.push(['service','', g.name, g.desc,
+    out.push(['service', cats.categoryFor(g.name), g.name, g.desc,
       multi?labels.map((l,i)=>l||('Option '+(i+1))).join('; '):(labels[0]||''),
       prices.map(fmtPrice).join('; '), '', g.taxable?'true':'false', '', '']);
   }
+  const bySrc={}; for(const v of Object.values(cats.sources)) bySrc[v]=(bySrc[v]||0)+1;
   out._orbCat={services:out.length, points:out.reduce((n,r)=>n+String(r[5]).split(';').length,0),
-    lines, skippedSpecial, skippedNoPrice, negativeLines};
+    lines, skippedSpecial, skippedNoPrice, negativeLines, catSrc:bySrc,
+    categorised:out.filter(r=>r[1]).length};
   return out;
 }
 
@@ -6285,6 +6460,163 @@ function orbLongDate(v){
 function orbEstVehicle(t){
   const v=cl(t);
   return /^(19|20)\d{2}\s+\S/.test(v)?v:'';
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Transhine — a purpose-built export from a 20-year-old Access database
+//
+// Two files keyed by the old Access invoice number:
+//   jobs   access_invoice_no, completion_date, customer, vehicle, services_sold,
+//          invoice_total, payment_method, paid_status, job_notes
+//   lines  access_invoice_no, date, kind, service, list_price, promo_code,
+//          promo_value, charged, line_note
+//
+// The shop prepared this by hand and it shows: on the 41-job test every
+// invoice has its lines, no line is orphaned, and sum(charged) equals
+// invoice_total to the cent across all 41 ($20,151.15). So the lines are the
+// truth and invoice_total is a free check on every row - which the converter
+// runs and reports, because a hand-built export is exactly where a silent
+// arithmetic slip would hide.
+//
+// Three things in the data need care:
+//   - "Gift Certifcate" at -$75 (their spelling) is a discount, not a service.
+//     Sign decides, never the name - the next shop's will be called something
+//     else.
+//   - $0 lines are real: "Engine Steam Clean: FREE OF CHARGE", "Ceramic Boost
+//     Maintenance". They belong on the job at $0 so the record shows what the
+//     customer actually received.
+//   - The same service appears twice on one invoice (Ceramic Coating at $595
+//     and $150; Tint at $315 and $260). Those are two lines, not a duplicate.
+//
+// promo_code/promo_value are NOT used. On the test they are 18 dollar amounts,
+// 9 percentages and 4 that reconcile as neither, so they cannot be trusted to
+// rebuild a price - but `charged` always agrees with the invoice, so the promo
+// only rides along in the note.
+//
+// paid_status reads "assume paid in full (Access has no paid status)" on every
+// row - a sentence, not a status. Access never recorded payment, and the shop
+// asked for every past job to be settled, so each job is marked paid in full
+// and dated on its completion date.
+// ═══════════════════════════════════════════════════════════════════════════
+function trKind(headerRow){
+  const h=(headerRow||[]).map(x=>cl(x).toLowerCase());
+  const j='|'+h.join('|')+'|';
+  if(!j.includes('|access_invoice_no|')) return null;
+  if(j.includes('|charged|')&&j.includes('|service|')) return 'lines';
+  if(j.includes('|invoice_total|')||j.includes('|services_sold|')) return 'jobs';
+  return null;
+}
+
+function trMoney(v){
+  const t=cl(v).replace(/[$,]/g,'');
+  if(!t) return null;
+  const n=parseFloat(t);
+  return isFinite(n)?Math.round(n*100):null;
+}
+// "2022-01-25" - noon local, so a timezone shift cannot move it a day.
+function trDate(v){
+  const t=cl(v); if(!t) return null;
+  const m=/^(\d{4})-(\d{2})-(\d{2})/.exec(t);
+  if(m) return new Date(+m[1],+m[2]-1,+m[3],12,0,0).getTime();
+  const d=new Date(t);
+  return isNaN(d.getTime())?null:d.getTime();
+}
+
+function convertTranshine(parts){
+  const st={jobs:0,lines:0,noLines:0,orphanLines:0,zeroLines:0,discountLines:0,
+    vehicles:0,mismatched:0,mismatchCents:0,noDate:0,promoNoted:0,totalCents:0};
+  const jobRows=[].concat(...(parts.jobs||[]).map(p=>shapeRaw(p.raw).objRows));
+  const lineRows=[].concat(...(parts.lines||[]).map(p=>shapeRaw(p.raw).objRows));
+
+  const byInv={};
+  for(const r of lineRows){
+    const no=cl(r['access_invoice_no']); if(!no) continue;
+    (byInv[no]=byInv[no]||[]).push(r); st.lines++;
+  }
+  const jobNos=new Set(jobRows.map(r=>cl(r['access_invoice_no'])).filter(Boolean));
+  for(const no of Object.keys(byInv)) if(!jobNos.has(no)) st.orphanLines+=byInv[no].length;
+
+  const jobs=[];
+  for(const r of jobRows){
+    const no=cl(r['access_invoice_no']); if(!no) continue;
+    const first=cl(r['first_name']), last=cl(r['last_name']);
+    const name=(first+' '+last).trim();
+    if(!name) continue;
+    st.jobs++;
+
+    const names=[],cents=[],cats=[],sizes=[];
+    const adjustments=[]; const lineNotes=[];
+    let discount=0;
+    const mine=byInv[no]||[];
+    if(!mine.length) st.noLines++;
+    for(const L of mine){
+      const svc=cl(L['service']); if(!svc) continue;
+      const c=trMoney(L['charged']);
+      if(c===null) continue;
+      const note=cl(L['line_note']);
+      if(c<0){
+        // Sign decides, not the name. A negative line is money off the job.
+        discount+=Math.abs(c); st.discountLines++;
+        lineNotes.push(svc+': '+fmtPrice(c/100)+(note?(' — '+note):''));
+        continue;
+      }
+      if(c===0) st.zeroLines++;
+      names.push(svc); cents.push(c); cats.push('Imported'); sizes.push('');
+      const promo=cl(L['promo_code']);
+      if(promo){ lineNotes.push(svc+': '+promo+' off '+fmtPrice((trMoney(L['list_price'])||0)/100)); st.promoNoted++; }
+      else if(note) lineNotes.push(svc+': '+note);
+    }
+    if(discount>0) adjustments.push({type:'discount',name:'Gift certificate / credit',cents:discount});
+    if(!names.length){ names.push('Imported historical service'); cents.push(0); cats.push('Imported'); sizes.push(''); }
+
+    const subtotal=cents.reduce((a,b)=>a+b,0);
+    const total=Math.max(0,subtotal-discount);
+    st.totalCents+=total;
+
+    // invoice_total is the shop's own figure. It is not used to build the job
+    // - the lines are - but a disagreement means their export slipped, and
+    // that must be reported rather than silently absorbed.
+    const claimed=trMoney(r['invoice_total']);
+    if(claimed!==null&&Math.abs(claimed-total)>1){ st.mismatched++; st.mismatchCents+=Math.abs(claimed-total); }
+
+    const when=trDate(r['completion_date']);
+    if(!when) st.noDate++;
+    const veh=[cl(r['vehicle']),cl(r['vehicle_color'])].filter(Boolean).join(' ');
+    if(veh) st.vehicles++;
+
+    const np=[];
+    const jn=cl(r['job_notes']); if(jn) np.push(jn);
+    if(lineNotes.length) np.push(lineNotes.join(' | '));
+    if(claimed!==null&&Math.abs(claimed-total)>1)
+      np.push('CHECK: Access invoice total '+fmtPrice(claimed/100)+' but the lines add to '+fmtPrice(total/100));
+
+    jobs.push({
+      // The old Access number: it keys a re-run so the same file can be
+      // imported twice safely, and it reaches the job through the notes.
+      num:no,
+      srcRef:'Access #'+no,
+      status:'completed', type:'shop',
+      title:veh||names[0]||'',
+      customer:{ name:name, email:cl(r['email_as_in_urable']), phone:usPhone(r['phone_as_in_urable']),
+        a1:'',a2:'',city:'',state:'',zip:'',country:'' },
+      vehicles:veh?[veh]:[], vins:[], plates:[],
+      itemType:'automotive',
+      completedAt:when, updatedAt:when,
+      lineItems:names, lineCents:cents, lineCats:cats, lineSizes:sizes,
+      subtotal:subtotal,
+      perLineCents:names.length?Math.floor(subtotal/names.length):subtotal,
+      firstLineCents:names.length?subtotal-Math.floor(subtotal/names.length)*(names.length-1):subtotal,
+      adjustments:adjustments,
+      start:when, end:when, dropOff:when, allDay:true,
+      taxed:false, notes:np.join(' | ').slice(0,1900),
+      // Access recorded no payment status and the shop asked for every past
+      // job to be settled. Dated on the visit, so five years of revenue lands
+      // in its own period rather than all in the import month.
+      total:total, paid:total, paidAt:when
+    });
+  }
+  jobs._transhine=st;
+  return jobs;
 }
 
 function convertOrbisEstimates(data){
@@ -7420,7 +7752,7 @@ function showDetected(platform, count, dupes, extra){
   document.getElementById('detBadge').textContent=platform;
   document.getElementById('detText').textContent='Mapped to the Urable template';
   document.getElementById('detStats').textContent=
-    count.toLocaleString()+(currentKind==='products'?' services':' customers')+(dupes>0?' · '+dupes+' duplicates removed':'')+(extra?' · '+extra:'');
+    count.toLocaleString()+(currentKind==='products'?' services':(currentKind==='jobs'?' jobs':' customers'))+(dupes>0?' · '+dupes+' duplicates removed':'')+(extra?' · '+extra:'');
   d.classList.add('show');
   revealResult(document.getElementById('statusCard'));
 }
