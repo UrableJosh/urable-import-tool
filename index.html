@@ -125,6 +125,7 @@ tbody tr:last-child td{border-bottom:none}
         <span class="platform-tag">Mobile Tech RX</span>
         <span class="platform-tag">Acuity</span>
         <span class="platform-tag">Housecall Pro</span>
+        <span class="platform-tag">QuickBooks</span>
         <span class="platform-tag">Google Calendar + Square</span>
         <span class="platform-tag any">+ Any other system</span>
       </div>
@@ -2570,7 +2571,7 @@ function cleanPrice(v){
 }
 // Price format for the CSV output. Urable's importer recognizes $-formatted
 // values; flip PRICE_DOLLAR to false to emit plain numbers instead.
-const BUILD='2026-12-01a transhine';
+const BUILD='2026-12-07a qbo-contact-list';
 const PRICE_DOLLAR=true;
 
 // A job line can carry its own amount, independent of the catalog entry's price
@@ -3724,6 +3725,309 @@ function convertQuickBooks(data){
   return ded;
 }
 
+// ─── QuickBooks Online "Customer Contact List" report ───────────────────────
+// Carheads Auto Group's list is the report QuickBooks Online writes itself
+// (Reports > Customer Contact List > Export), which is a different animal
+// from the QuickBooks customer list above: six columns - Customer full name,
+// Phone numbers, Email, Full name, Bill address, Ship address - under a
+// three-line title block, with a timestamp line at the bottom.
+//
+// Dropped on the tool as it stood, it went to the manual mapper with the
+// shop's own name offered as the only column heading: the title rule strips
+// ONE title row, and this report has a company line, a report line and a
+// blank before the headings. Past that, four things need reading rather than
+// mapping:
+//
+//  - "Phone numbers" is labelled text, not a number: "Mobile:(267) 566-6842",
+//    "Phone:(757) 332-8279 Mobile:(757) 332-8279", "Phone:+1 (254) 394-6860".
+//    Stripping the non-digits from the two-number form gives twenty digits
+//    and no phone at all.
+//  - The address is one run with nothing between street and city:
+//    "962 Pinevile Road New Hope PA 18938". The state and ZIP come off the
+//    end cleanly; where the street stops and the city starts is only knowable
+//    from a street word ("Road") or from a city the file has already shown
+//    elsewhere. Where neither settles it the address stays whole in Address
+//    Line 1 and says so - a long street line is harmless, a wrong city is not.
+//  - QuickBooks' bank feed files deposits under whoever sent them, so the
+//    customer list picks up "VENMO CASHOUT", "INTUIT FINANCING" and "Capital
+//    One", and every new company starts with a "Sample Customer". None of
+//    those is somebody the shop works for. They are removed and NAMED, never
+//    silently, and only when the row has no phone, email or address.
+//  - The last line is the time the report was run, sitting in the name column.
+const QBC_NAME_HEADERS=['customer full name','customer','customer name','customer display name','display name'];
+function qbcNorm(c){ return cl(c).toLowerCase().replace(/\s+/g,' '); }
+// True for this report's heading row, in the current wording ("Customer full
+// name / Phone numbers / Bill address") or the older one ("Customer / Phone
+// Numbers / Billing Address"). Read by cell value, not by position: a
+// spreadsheet export of the same report can carry an empty leading column.
+// The name + Full name + bill-address trio is what makes it this report and
+// nothing else, so it is safe to test ahead of the filename rules.
+function qbcHeaderRow(row){
+  const h=(row||[]).map(qbcNorm);
+  return h.some(x=>QBC_NAME_HEADERS.includes(x))&&h.includes('full name')&&
+         (h.includes('phone numbers')||h.includes('phone number')||h.includes('phone'))&&
+         (h.includes('bill address')||h.includes('billing address'));
+}
+// " Sunday, December 06, 2026 11:27 AM GMT-05:00"
+const QBC_FOOTER=/^(?:mon|tues|wednes|thurs|fri|satur|sun)day,\s+[a-z]+\.?\s+\d{1,2},\s+\d{4}\b/i;
+// Cut the title block off the top and the timestamp off the bottom. Gated
+// entirely on finding this report's own heading row under nothing but title
+// lines, so every other file comes back untouched - Shopmonkey's template
+// keeps its headings on the third row and must not be "tidied" by this.
+function qbcShape(raw){
+  if(!raw||!raw.length) return raw;
+  const filled=r=>(r||[]).filter(c=>cl(c)).length;
+  let hi=-1;
+  for(let i=0;i<Math.min(raw.length,10);i++){
+    if(qbcHeaderRow(raw[i])){ hi=i; break; }
+    if(filled(raw[i])>1) return raw;
+  }
+  if(hi<0) return raw;
+  let end=raw.length;
+  while(end>hi+1){
+    const r=raw[end-1]||[], n=filled(r);
+    if(n===0){ end--; continue; }
+    if(n===1&&QBC_FOOTER.test(cl(r.find(c=>cl(c))))){ end--; continue; }
+    break;
+  }
+  return (hi===0&&end===raw.length)?raw:raw.slice(hi,end);
+}
+function qbcKeys(sample){
+  const keys=Object.keys(sample||{});
+  const find=names=>keys.find(k=>names.includes(qbcNorm(k)))||'';
+  return {name:find(QBC_NAME_HEADERS), phone:find(['phone numbers','phone number','phone']),
+          email:find(['email','e-mail','email address']), full:find(['full name']),
+          bill:find(['bill address','billing address']), ship:find(['ship address','shipping address'])};
+}
+// "Phone:(757) 332-8279 Mobile:(757) 332-8279" -> one entry per label. A cell
+// with no label at all is a single unlabelled number.
+const QBC_PHONE_LABEL=/\b(phone|mobile|cell|fax|home|work|main|other)\s*:\s*/gi;
+function qbcPhones(v){
+  const s=cl(v);
+  if(!s) return [];
+  const marks=[]; let m;
+  QBC_PHONE_LABEL.lastIndex=0;
+  while((m=QBC_PHONE_LABEL.exec(s))) marks.push({label:m[1].toLowerCase(),start:m.index,end:QBC_PHONE_LABEL.lastIndex});
+  if(!marks.length) return [{label:'',raw:s}];
+  return marks.map((k,i)=>({label:k.label,
+    raw:s.slice(k.end,i+1<marks.length?marks[i+1].start:s.length).replace(/[\s,;]+$/,'').trim()})).filter(p=>p.raw);
+}
+// Urable texts customers, so the mobile is the number to put on the record
+// when QuickBooks holds more than one. A fax is never the primary.
+const QBC_PHONE_ORDER=['mobile','cell','phone','main','','home','work','other'];
+function qbcPrettyPhone(d){ return '('+d.slice(0,3)+') '+d.slice(3,6)+'-'+d.slice(6); }
+// Street words splitUSAddress does not carry, met in this list: "9 Holly
+// Cluster Doylestown", "3219 Indian Walk Mechansville".
+const QBC_SUFFIX_EXTRA=/^(cluster|walk|alley|aly|turnpike|tpke|plaza|plz|mews|crescent|cres|expressway|expy|commons|close)$/i;
+// Street words that also START town names - Glen Mills, Point Pleasant, Park
+// Ridge, Ridge Manor. After another street word ("100 Main St Glen Mills")
+// there is no telling which reading is right, so that split is not trusted.
+const QBC_SUFFIX_AMBIG=/^(glen|park|point|pointe|ridge|hills|heights|gardens|run|bend|cove|square|loop|row|path|trail)$/i;
+const QBC_TWO_WORD_STATE=/(^|[,\s])(new hampshire|new jersey|new mexico|new york|north carolina|north dakota|rhode island|south carolina|south dakota|west virginia|district of columbia)(?=[,\s]*(?:\d{5}(?:-\d{4})?)?\s*$)/i;
+const QBC_COUNTRY_TAIL=/[,\s]+(?:united states of america|united states|usa|u\.s\.a\.?|u\.s\.?|us)\s*$/i;
+function qbcIsSuffix(t){ return WIX_ST_SUFFIX.test(t)||QBC_SUFFIX_EXTRA.test(t); }
+function qbcCityWord(t){ return /^[A-Za-z][A-Za-z.'-]*$/.test(t)&&!qbcIsSuffix(t); }
+// One address cell -> {street, city, state, zip}. `sure` says whether the city
+// was identified well enough to teach the second pass what this shop's towns
+// are called.
+function qbcAddress(v){
+  let s=cl(v).replace(/\s*[\r\n]+\s*/g,', ').replace(/\s+/g,' ').trim();
+  if(!s) return null;
+  s=s.replace(QBC_COUNTRY_TAIL,'').trim();
+  s=s.replace(QBC_TWO_WORD_STATE,(m,lead,name)=>lead+STATE_ABBR[name.toLowerCase()]);
+  let [street,city,state,zip]=splitUSAddress(s);
+  const whole=[street,city].filter(Boolean).join(' ');
+  const hadComma=/,/.test(s);
+  let sure=!!city;
+  // "100 Main St Glen | Mills": the cut landed between two street words, the
+  // second of which opens plenty of town names. Put it back together.
+  if(city&&!hadComma){
+    const w=street.split(' ');
+    if(w.length>=2&&QBC_SUFFIX_AMBIG.test(w[w.length-1])&&qbcIsSuffix(w[w.length-2])){
+      street=whole; city=''; sure=false;
+    }
+  }
+  if(!city&&street){
+    // A PO box has no street word to cut at, but nothing follows the box
+    // number except the town.
+    const pm=street.match(/^((?:p\.?\s*o\.?|post\s+office)\s*box\s+[A-Za-z0-9-]+)[,\s]+([A-Za-z][A-Za-z .'-]{1,29})$/i);
+    if(pm&&pm[2].split(' ').every(qbcCityWord)){ street=pm[1]; city=pm[2]; sure=true; }
+  }
+  if(!city&&street){
+    const w=street.split(' ');
+    for(const take of [2,1]){
+      if(w.length<take+2) continue;
+      const cand=w.slice(w.length-take);
+      if(cand.every(qbcCityWord)&&QBC_SUFFIX_EXTRA.test(w[w.length-take-1])){
+        city=cand.join(' '); street=w.slice(0,w.length-take).join(' '); sure=true; break;
+      }
+    }
+  }
+  // "Doylestown PA 18901" with no street at all: that word is the town.
+  if(!city&&street&&(state||zip)&&!/\d/.test(street)&&street.split(' ').length<=3&&
+     street.split(' ').every(qbcCityWord)){ city=street; street=''; }
+  return {street,city,state,zip,sure};
+}
+// Names the bank feed puts on the customer list. Only ever applied to a row
+// with no phone, email or address, and everything it removes is listed for
+// the operator - "Stripe Auto Graphics" with a phone number is a customer.
+const QBC_BANKFEED_PREFIX=/^(?:venmo|pay\s?pal|zelle|cash\s?app|intuit|quickbooks|affirm|klarna|afterpay|sunbit|synchrony|capital\s+one|wells\s+fargo|bank\s+of\s+america|american\s+express|amex)\b/i;
+const QBC_BANKFEED_EXACT=/^(?:(?:square|stripe)(?:\s+(?:inc|deposit|deposits|payments?|payout|payouts|transfer|capital))?|(?:jpmorgan\s+)?chase(?:\s+bank)?|citi(?:bank)?|td\s+bank|pnc(?:\s+bank)?|us\s+bank|(?:bank\s+)?deposit)$/i;
+const QBC_ENTITY_CASE={llc:'LLC',llp:'LLP',lp:'LP',pllc:'PLLC',pc:'PC',inc:'Inc',corp:'Corp',co:'Co',ltd:'Ltd',dba:'DBA',usa:'USA'};
+// "HOGIE SHINES, LLC" -> "Hogie Shines, LLC". The shared case repair would
+// write "Llc"; a name that already mixes cases is left exactly as typed.
+function qbcBizCase(name){
+  if(name!==name.toUpperCase()&&name!==name.toLowerCase()) return name;
+  return name.toLowerCase().replace(/[a-z0-9']+/g,w=>QBC_ENTITY_CASE[w]||(w.charAt(0).toUpperCase()+w.slice(1)));
+}
+function convertQBContacts(data){
+  const st={rows:0,business:0,phones:0,altPhones:0,badPhones:0,emails:0,addresses:0,
+            unsplit:0,cityFromList:0,noContact:0,shipDiffers:0};
+  const dropped=[], recs=[];
+  if(!data||!data.length) return [];
+  const K=qbcKeys(data[0]);
+  const g=(r,k)=>K[k]?cl(r[K[k]]):'';
+  const tok=s=>s.toLowerCase().replace(/[^a-z0-9\s]/g,' ').split(/\s+/).filter(Boolean).sort().join(' ');
+  const flat=s=>cl(s).toLowerCase().replace(/[^a-z0-9]/g,'');
+  for(const r of data){
+    const fullRaw=g(r,'full');
+    const full=fullRaw.replace(/\s+/g,' ');
+    const display=g(r,'name').replace(/\s+/g,' ')||full;
+    if(!display) continue;
+    const phoneCell=g(r,'phone'), emailCell=g(r,'email'), bill=g(r,'bill'), ship=g(r,'ship');
+    // The report's own timestamp, if it survived to here.
+    if(QBC_FOOTER.test(display)&&!fullRaw&&!phoneCell&&!emailCell&&!bill&&!ship) continue;
+    st.rows++;
+    const np=[];
+
+    // ── phones ──
+    const usable=[], bad=[];
+    for(const p of qbcPhones(phoneCell)){
+      let num=p.raw, ext='';
+      const em=num.match(/\s*(?:x|ext\.?|extension)\s*(\d{1,6})\s*$/i);
+      if(em){ ext=em[1]; num=num.slice(0,em.index); }
+      if(usPhoneUsable(num)) usable.push({label:p.label,num:usPhone(num),ext});
+      else if(/\d/.test(p.raw)) bad.push(p.raw);
+    }
+    const rank=l=>{ const i=QBC_PHONE_ORDER.indexOf(l); return i<0?99:i; };
+    const prim=usable.filter(u=>u.label!=='fax').sort((a,b)=>rank(a.label)-rank(b.label))[0];
+    const phone=prim?prim.num:'';
+    if(phone) st.phones++;
+    if(prim&&prim.ext) np.push('Phone extension: '+prim.ext);
+    const seenNum=new Set(phone?[phone]:[]);
+    for(const u of usable){
+      if(u===prim||seenNum.has(u.num)) continue;
+      seenNum.add(u.num);
+      const lab=u.label?u.label.charAt(0).toUpperCase()+u.label.slice(1):'';
+      if(u.label==='fax') np.push('Fax: '+qbcPrettyPhone(u.num));
+      else { np.push('Alt phone'+(lab?' ('+lab+')':'')+': '+qbcPrettyPhone(u.num)+(u.ext?' ext. '+u.ext:'')); st.altPhones++; }
+    }
+    if(bad.length){
+      st.badPhones++;
+      np.push('Phone in QuickBooks was "'+bad.join(' / ')+'", which is not a usable number — not imported');
+    }
+
+    // ── email: QuickBooks allows several in the one field ──
+    const emails=[]; const seenEm=new Set();
+    for(const bit of emailCell.split(/[;,\s]+/)){
+      const e=cleanEmail(bit);
+      if(e&&!seenEm.has(e.toLowerCase())){ seenEm.add(e.toLowerCase()); emails.push(e); }
+    }
+    const email=emails[0]||'';
+    if(email) st.emails++;
+    for(const e of emails.slice(1)) np.push('Alt email: '+e);
+    if(emailCell&&!email) np.push('Email in QuickBooks was "'+emailCell+'", which is not a usable address — not imported');
+
+    // ── not a customer ──
+    const contactless=!phone&&!email&&!bill&&!ship&&!bad.length&&!emailCell;
+    if(contactless){
+      if(/^sample customer$/i.test(display)){ dropped.push(display+' — the placeholder record QuickBooks creates in every new company'); continue; }
+      if(QBC_BANKFEED_PREFIX.test(display)||QBC_BANKFEED_EXACT.test(display)){
+        dropped.push(display+' — a bank or payment-processor name from the QuickBooks bank feed, with no phone, email or address');
+        continue;
+      }
+    }
+
+    // ── name ──
+    // Business or person is read from the name itself, for the reason set out
+    // in convertQuickBooks: QuickBooks fills its contact-name fields for
+    // companies and people alike, so their presence proves nothing.
+    const isBiz=QB_BIZ_WORD.test(display);
+    let first, last;
+    if(isBiz){
+      first=qbcBizCase(display); last='';
+      if(full&&!flat(display).includes(flat(full))) np.unshift('Contact: '+full);
+      st.business++;
+    } else if(full){
+      // "AJ  Eggert": QuickBooks joins first, middle and last with a space
+      // each, so an empty middle name leaves a double space exactly where the
+      // first name ends - a better cut than the first word.
+      const parts=fullRaw.split(/\s{2,}/).map(x=>x.replace(/\s+/g,' ').trim()).filter(Boolean);
+      if(parts.length===2){ first=parts[0]; last=parts[1]; }
+      else { const p=splitName(full); first=p[0]; last=p[1]; }
+      if(tok(display)!==tok(full)) np.unshift('QuickBooks display name: '+display);
+    } else { const p=splitName(display); first=p[0]; last=p[1]; }
+
+    // ── address: bill is the customer's; ship is kept when it differs ──
+    let addr=qbcAddress(bill);
+    if(!addr&&ship) addr=qbcAddress(ship);
+    else if(addr&&ship&&flat(ship)!==flat(bill)){ np.push('Ship address: '+ship.replace(/\s+/g,' ')); st.shipDiffers++; }
+    if(addr) st.addresses++;
+    if(!phone&&!email&&!addr) st.noContact++;
+
+    recs.push({first,last,isBiz,addr,phone,email,np});
+  }
+
+  // Second pass over the addresses: a town this list has already shown
+  // unambiguously is recognised on the rows where no street word marks the
+  // join. Longest first, so "New Hope" is tried before "Hope".
+  const known=new Set();
+  for(const x of recs) if(x.addr&&x.addr.sure&&x.addr.city) known.add(x.addr.city.toLowerCase());
+  const knownList=[...known].sort((a,b)=>b.length-a.length);
+  for(const x of recs){
+    const a=x.addr;
+    if(!a||a.city||!a.street) continue;
+    const low=a.street.toLowerCase();
+    for(const c of knownList){
+      if(low.length>c.length+1&&/[,\s]/.test(low.charAt(low.length-c.length-1))&&low.endsWith(c)){
+        a.city=a.street.slice(a.street.length-c.length);
+        a.street=a.street.slice(0,a.street.length-c.length).replace(/[,\s]+$/,'').trim();
+        st.cityFromList++;
+        break;
+      }
+    }
+    if(!a.city&&(a.state||a.zip)){
+      st.unsplit++;
+      x.np.push('QuickBooks holds this address as one line and the city could not be told apart from the street — it is whole in Address Line 1, check it');
+    }
+  }
+
+  const out=[];
+  for(const x of recs){
+    const a=x.addr||{street:'',city:'',state:'',zip:''};
+    out.push([x.first,x.last,x.isBiz?'Business':'Person',a.street,'',a.city,a.state,a.zip,
+              countryFor(a.state,a.zip,x.phone),x.phone,x.email,x.np.join(' | ').slice(0,1800),'']);
+  }
+  // dedup repairs case one field at a time, so it reads the "AJ" of "AJ
+  // Eggert" as a shouted name and writes "Aj". Beside a surname typed in
+  // ordinary mixed case, two or three capitals are initials somebody meant -
+  // remember them here and put them back afterwards. A list that shouts both
+  // names ("ED SMITH") is still repaired as before.
+  const initials={};
+  for(const r of out){
+    if(r[2]==='Person'&&/^[A-Z]{2,3}$/.test(r[0])&&r[1]&&r[1]!==r[1].toUpperCase()&&r[1]!==r[1].toLowerCase())
+      initials[r[0].toLowerCase()+'|'+r[1].toLowerCase()]=r[0];
+  }
+  const ded=dedup(out);
+  for(const r of ded){
+    const keep=initials[String(r[0]||'').toLowerCase()+'|'+String(r[1]||'').toLowerCase()];
+    if(keep) r[0]=keep;
+  }
+  ded._qbc=st;
+  ded._dropped=dropped;
+  return ded;
+}
+
 // ─── Any list whose columns say what they are ───────────────────────────────
 // Ellie's list for Wheely Clean Mobile Detail is FIRST NAME, LAST NAME, PHONE,
 // EMAIL and nothing else - a list the shop kept by hand in Google Drive. No
@@ -3877,6 +4181,10 @@ function detectPlatform(filename, headers, rawRows){
   // anyone looked at the columns.
   const hjoin=hl.join('|');
   if(hjoin.includes('detalle_original')&&hjoin.includes('cliente')) return 'agenda';
+  // QuickBooks Online names this report "<Company>_Customer Contact List", so
+  // the filename is the shop's own name - "Town Square Detailing_..." must not
+  // be handed to the Square converter. Its heading row is unmistakable.
+  if(qbcHeaderRow(headers)) return 'qbcontacts';
   if(fn.includes('detail-bookie')||fn.includes('detail_bookie')) return 'detailbookie';
   if(fn.includes('jobber')) return 'jobber';
   if(fn.includes('shopmonkey')||fn.includes('customer-')) return 'shopmonkey';
@@ -7092,7 +7400,7 @@ function convertTekmetric(data){
   return rows;
 }
 
-const CUSTOMER_PLATFORM_NAMES={'jobber':'Jobber','shopmonkey':'Shopmonkey','fieldd':'Fieldd','square':'Square','ebms':'EBMS','ghl':'GoHighLevel','tintwiz':'TintWiz','detailbookie':'Detail Bookie','hubspot':'HubSpot','stripe':'Stripe','mtrx':'Mobile Tech RX','urablecust':'Urable customer export','squarealt':'Square','jobsexport':'Jobs export','smfleet':'Shopmonkey Fleet','billship':'Customer export','urable':'Urable template','acuity':'Acuity Scheduling','tekmetric':'Tekmetric','hcpcust':'Housecall Pro','purchased':'Bought client list','agenda':'Google Calendar + Square agenda','orbisclients':'OrbisX','simplelist':'Merged client list','qbcust':'QuickBooks customer list','generic':'Matched by column name','wix':'Wix','orbisleads':'OrbisX leads'};
+const CUSTOMER_PLATFORM_NAMES={'jobber':'Jobber','shopmonkey':'Shopmonkey','fieldd':'Fieldd','square':'Square','ebms':'EBMS','ghl':'GoHighLevel','tintwiz':'TintWiz','detailbookie':'Detail Bookie','hubspot':'HubSpot','stripe':'Stripe','mtrx':'Mobile Tech RX','urablecust':'Urable customer export','squarealt':'Square','jobsexport':'Jobs export','smfleet':'Shopmonkey Fleet','billship':'Customer export','urable':'Urable template','acuity':'Acuity Scheduling','tekmetric':'Tekmetric','hcpcust':'Housecall Pro','purchased':'Bought client list','agenda':'Google Calendar + Square agenda','orbisclients':'OrbisX','simplelist':'Merged client list','qbcust':'QuickBooks customer list','qbcontacts':'QuickBooks Online contact list','generic':'Matched by column name','wix':'Wix','orbisleads':'OrbisX leads'};
 
 // One dispatch table, used by the single-file path and the multi-file path
 // alike — so a converter added later can't reach one and miss the other.
@@ -7123,6 +7431,7 @@ function convertCustomerRows(platform, raw, rawObjRows){
   if(platform==='hcpcust') return convertHCPCustomers(rawObjRows);
   if(platform==='purchased') return convertPurchasedList(rawObjRows);
   if(platform==='qbcust') return convertQuickBooks(rawObjRows);
+  if(platform==='qbcontacts') return convertQBContacts(rawObjRows);
   if(platform==='generic'){
     // Re-derive from the keys the rows are actually indexed by, so the mapping
     // cannot drift from the data.
@@ -7224,6 +7533,10 @@ function fdRenameHeaders(headerRow){
 }
 
 function shapeRaw(raw){
+  // QuickBooks Online report: title block above, timestamp below. A no-op for
+  // every other file. Both header-extraction sites need it, same as the
+  // Fieldd rename.
+  raw=qbcShape(raw);
   if(raw[0]&&raw[0].filter(c=>cl(c)).length===1&&raw[1]&&raw[1].filter(c=>cl(c)).length>3) raw=raw.slice(1);
   const headerRow=fdRenameHeaders(raw[0]||[]);
   // r[i] || '' loses the NUMBER ZERO, because 0 is falsy. Every $0 price,
@@ -7241,6 +7554,9 @@ function shapeRaw(raw){
 function processRaw(raw, filename){
   hideError();
   document.getElementById('mapperCard').style.display='none';
+  // QuickBooks Online's Customer Contact List sits under a three-line title
+  // block the one-row rule below cannot clear, and ends in a timestamp line.
+  raw=qbcShape(raw);
   // A title row above the headers: Jobber writes "... export", a shop's own
   // workbook writes "Leads from Cody's Car Care". One filled cell over a row
   // with several is a title either way.
@@ -7586,6 +7902,16 @@ function processRaw(raw, filename){
     }catch(e){}
   }
   if(rows._generic&&rows._generic.junkName) extra.push(rows._generic.junkName+' row(s) had prose where a name should be \u2014 cold sales emails pasted into the list \u2014 and were skipped');
+  if(rows._qbc){
+    const q=rows._qbc, L=n=>n.toLocaleString();
+    extra.push(L(q.phones)+' with a phone, '+L(q.emails)+' with an email, '+L(q.addresses)+' with an address');
+    if(q.business) extra.push(L(q.business)+' detected as business'+(q.business===1?'':'es'));
+    if(q.altPhones) extra.push(L(q.altPhones)+' second number'+(q.altPhones===1?'':'s')+' kept in Notes');
+    if(q.badPhones) extra.push(L(q.badPhones)+' unusable phone number'+(q.badPhones===1?'':'s')+' kept in Notes');
+    if(q.shipDiffers) extra.push(L(q.shipDiffers)+' with a different ship address, kept in Notes');
+    if(q.unsplit) extra.push(L(q.unsplit)+' address'+(q.unsplit===1?'':'es')+' where the city could not be told apart from the street \u2014 left whole in Address Line 1 and flagged in Notes');
+    if(q.noContact) extra.push(L(q.noContact)+' with no phone, email or address \u2014 names only');
+  }
   if(rows._crossNoted) extra.push(rows._crossNoted+' pair'+(rows._crossNoted===1?'':'s')+' share a phone or email under different names \u2014 kept separate, review in Urable');
   if(rows._acuity){
     const a=rows._acuity;
