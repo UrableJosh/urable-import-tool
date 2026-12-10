@@ -55,7 +55,10 @@ After either, wait 60–90s, then verify with a cache-busted URL
   labelled phone numbers), Urable template, plus a column mapper for anything
   else.
 - **Products/Services:** Jobber, Square catalog, Housecall Pro, Urable template
-  (current + legacy single-price), tiered-variant sheets, generic services sheets.
+  (current + legacy single-price), tiered-variant sheets, generic services sheets,
+  and hand-typed price menus (one package per column, prices written as
+  "COUPE $200" / "$17 ft" / "$180-220") — drop all of a shop's menu sheets
+  together.
 - **Jobs:** Urable jobs export, Detail Bookie all-jobs export, Detail Bookie
   tickets.
 

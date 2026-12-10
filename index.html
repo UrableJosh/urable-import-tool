@@ -148,6 +148,7 @@ tbody tr:last-child td{border-bottom:none}
         <span class="platform-tag">Fieldd</span>
         <span class="platform-tag">TintWiz</span>
         <span class="platform-tag">Urable</span>
+        <span class="platform-tag">Price menu sheets</span>
         <span class="platform-tag any">+ Any services sheet</span>
       </div>
     </div>
@@ -2451,6 +2452,10 @@ function processBundle(parts, kind){
     for(const p of parts){ const k=orbKind(shapeRaw(p.raw).headerRow); if(k) (ob[k]=ob[k]||[]).push(p); }
     if(ob.invoices) return processOrbisCatalog(ob, parts);
     if(parts.length===1) return processRaw(parts[0].raw, parts[0].name);
+    // A shop that types its menu into sheets sends one per service line -
+    // detailing, boats, coatings. They are one catalog; read them together so
+    // size labels are compared across all of it and a sheet sent twice is seen.
+    if(parts.some(p=>pkgCardSheet(p.raw))) return processCardSheets(parts);
     showError('Drop one services/products export here \u2014 or, for OrbisX, the invoices file together with its Packages, Services and Calendar Events files so the categories come across.');
     return;
   }
@@ -2571,7 +2576,7 @@ function cleanPrice(v){
 }
 // Price format for the CSV output. Urable's importer recognizes $-formatted
 // values; flip PRICE_DOLLAR to false to emit plain numbers instead.
-const BUILD='2026-12-07a qbo-contact-list';
+const BUILD='2026-12-10a package-cards';
 const PRICE_DOLLAR=true;
 
 // A job line can carry its own amount, independent of the catalog entry's price
@@ -3117,6 +3122,319 @@ function convertGenericProductsSheet(data, cols){
       '','true','','']);
   }
   return out;
+}
+
+// ─── Package price sheets ("cards") ─────────────────────────────────────────
+// Nick Lynch's catalog arrived as six Google Sheets, each laid out the way a
+// printed price menu is: one package per column, its name on top, what it
+// includes listed underneath, and the prices typed into cells as words -
+// "COUPE $200", "tTRUCK$275", "$17 ft", "$180-220", "Flat rate: $130". There
+// is no header row and no table, so every detector declined it and the file
+// went to the CUSTOMER mapper with "INTERIOR DETAIL PACKAGE" offered as a
+// column to map.
+//
+// It is read here column by column instead of row by row. Each column is a
+// run of cells; the first is the package name, a short line saying "include"
+// or ending in "services" opens a list, a line ending in a dollar amount is a
+// price, and everything else is description. What decides the shape of the
+// result is the price lines:
+//
+//   "COUPE $200" x5      -> one service, five labelled price points
+//   "$17 ft"             -> one price point labelled "Per foot" - the rate,
+//                           not a total; the shop multiplies by length
+//   "$180-220"           -> two price points, "From" and "Up to". A range
+//                           cannot be a price, and picking either end alone
+//                           would put a number on the job the shop never
+//                           quoted as THE price
+//   "Custom Pricing: …"  -> $0.00 on a point labelled "Quoted", as Square's
+//                           "variable" is handled
+//   a column headed "ADD ONS" whose lines are "Headlight restoration $100"
+//                        -> each line its own service, not six sizes of one
+//
+// Two repairs are made, both reported: a size label one keystroke away from a
+// label the other packages agree on is brought into line ("tTRUCK" -> Truck,
+// "COMACT SUV" -> Compact SUV), because one service whose price point is
+// spelled differently from every other is a catalog the shop has to fix by
+// hand; and names typed in capitals are put in ordinary title case.
+//
+// The converter counts every dollar amount in the sheet and every one it put
+// on a service, and says so when they differ.
+const PKG_PRICE=/^(.*?)[\s:\-\u2013]*\$\s*([\d,]+(?:\.\d{1,2})?)\s*(?:(?:-|\u2013|to)\s*\$?\s*([\d,]+(?:\.\d{1,2})?))?\s*(?:(?:\/|per)?\s*(ft|foot|feet|hr|hrs|hour|hours)\b\.?)?\s*$/i;
+const PKG_LABEL_GENERIC=/^(flat\s*rate|flat|package\s*price|price|pricing|rate|cost|total|only)$/i;
+const PKG_LABEL_FROM=/^(starting(\s+at)?|starts\s+at|from|as\s+low\s+as)$/i;
+const PKG_INCLUDE=/\binclude[sd]?\b/i;
+const PKG_QUOTED=/^(custom\s+(pricing|quote)|call\s+for\s+(a\s+)?(quote|pricing|price)|by\s+quote|quote\s+only|(pricing|price)\s+varies)\b/i;
+const PKG_ADDON=/^(add[\s-]*ons?|extras?|a\s+la\s+carte|additional\s+services|upgrades?)\b/i;
+const PKG_ACRONYM=new Set(['suv','suvs','ppf','rv','rvs','atv','utv','xl','xxl','awd']);
+const PKG_SMALL=new Set(['and','or','of','the','a','an','for','to','in','on','n','with']);
+function pkgWords(t){ return cl(t).split(/\s+/).filter(Boolean); }
+// {label, lo, hi, unit} for a cell that is a price, else null. A sentence that
+// happens to end in an amount is not a price line: the label is at most four
+// words.
+function pkgPriceLine(t){
+  const s=cl(t);
+  if(!s.includes('$')) return null;
+  const m=s.match(PKG_PRICE);
+  if(!m) return null;
+  const label=cl(m[1]).replace(/[\s:\-\u2013]+$/,'');
+  if(pkgWords(label).length>4) return null;
+  const lo=parseFloat(m[2].replace(/,/g,'')), hi=m[3]?parseFloat(m[3].replace(/,/g,'')):null;
+  if(isNaN(lo)) return null;
+  return {label,lo,hi:(hi!==null&&!isNaN(hi)&&hi>lo)?hi:null,unit:(m[4]||'').toLowerCase()};
+}
+function pkgIsHead(t){
+  const s=cl(t);
+  return pkgWords(s).length<=5&&(PKG_INCLUDE.test(s)||/\bservices?:?$/i.test(s));
+}
+// Capitals typed for emphasis: at least half the words are all upper case.
+function pkgShouting(s){
+  const w=cl(s).split(/[^A-Za-z]+/).filter(x=>x.length>=2);
+  if(!w.length) return false;
+  return w.filter(x=>x===x.toUpperCase()).length*2>=w.length;
+}
+function pkgTitleCase(s){
+  let first=true;
+  return cl(s).toLowerCase().replace(/[a-z0-9'\u2019]+/g,w=>{
+    const lead=first; first=false;
+    if(PKG_ACRONYM.has(w)) return w.replace(/s$/,'').toUpperCase()+(/s$/.test(w)&&w.length>3?'s':'');
+    if(!lead&&PKG_SMALL.has(w)) return w;
+    return w.charAt(0).toUpperCase()+w.slice(1);
+  });
+}
+function pkgEditDistance(a,b){
+  const m=a.length,n=b.length; if(Math.abs(m-n)>2) return 3;
+  let prev=[]; for(let j=0;j<=n;j++) prev[j]=j;
+  for(let i=1;i<=m;i++){
+    const cur=[i];
+    for(let j=1;j<=n;j++) cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));
+    prev=cur;
+  }
+  return prev[n];
+}
+// The category is the only thing the sheet does not say about itself; the
+// file does. "URABLE AUTO DETAIL PACKAGES #1 - Sheet1.csv" is Google's
+// "<document> - <tab>" naming around the shop's own title.
+function pkgCategory(partName){
+  const bits=String(partName||'').split(' \u2014 ');
+  let tab=bits.length>1?bits[bits.length-1]:'';
+  let file=bits[0].replace(/\.(csv|tsv|xlsx|xls)$/i,'');
+  const g=file.match(/^(.*\S)\s+-\s+([^-]+)$/);
+  if(g&&!tab){ file=g[1]; tab=g[2]; }
+  const generic=!cl(tab)||/^(sheet|tab|page|hoja)\s*\d*$/i.test(cl(tab));
+  let base=(generic?file:tab).replace(/^\s*urable\b[\s:_-]*/i,'').replace(/[#(]\s*\d+\s*\)?/g,' ')
+    .replace(/_+/g,' ').replace(/\s+/g,' ').trim();
+  return pkgShouting(base)?pkgTitleCase(base):base;
+}
+// A products file with a real header row is never this, whatever its cells
+// say - the header detectors keep first refusal.
+function pkgCardSheet(raw){
+  if(!raw||!raw.length) return false;
+  const first=raw.find(r=>(r||[]).some(c=>cl(c)))||[];
+  if(detectProductPlatform('',first)) return false;
+  let priced=0, includes=0, quoted=0;
+  for(const r of raw) for(const c of (r||[])){
+    const t=cl(c); if(!t) continue;
+    const p=pkgPriceLine(t);
+    if(p&&(p.label||p.unit||p.hi!==null)) priced++;
+    else if(PKG_QUOTED.test(t)) quoted++;
+    else if(PKG_INCLUDE.test(t)&&pkgWords(t).length<=5) includes++;
+  }
+  return includes>=1&&(priced>=1||quoted>=1);
+}
+// One sheet -> cards: {title, body:[{k:'head'|'line',t}], prices:[…], quoted}.
+function pkgReadCards(raw, partName){
+  const grid=(raw||[]).map(r=>(r||[]).map(c=>cl(c)));
+  const width=grid.reduce((m,r)=>Math.max(m,r.length),0);
+  // "COUPE | $200": a column holding nothing but amounts belongs to the words
+  // on its left.
+  for(let c=1;c<width;c++){
+    const cells=grid.map(r=>r[c]||'').filter(Boolean);
+    if(!cells.length||!cells.every(t=>/^\$?\s*[\d,]+(\.\d{1,2})?$/.test(t))||!cells.some(t=>t.includes('$'))) continue;
+    for(const r of grid){
+      if(!r[c]) continue;
+      if(r[c-1]&&!r[c-1].includes('$')){ r[c-1]=r[c-1]+' '+(r[c].includes('$')?r[c]:'$'+r[c]); r[c]=''; }
+    }
+  }
+  const cols=[];
+  for(let c=0;c<width;c++){
+    const lines=[];
+    grid.forEach((r,i)=>{ if(r[c]) lines.push({r:i,t:r[c]}); });
+    if(lines.length) cols.push(lines);
+  }
+  // A sheet that is one column wide often opens with its own title - "URABLE
+  // FLEET PACKAGE" over "FLEET DETAILING SERVICES". It is the title when it
+  // says nothing the file name does not.
+  if(cols.length===1&&cols[0].length>=3){
+    const L=cols[0], fileTok=new Set(String(partName||'').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+    const t1=L[0].t.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    const second=L[1].t;
+    if(t1.length>=2&&t1.every(w=>fileTok.has(w))&&!pkgPriceLine(second)&&!PKG_INCLUDE.test(second)&&
+       !PKG_QUOTED.test(second)&&pkgWords(second).length<=6) cols[0]=L.slice(1);
+  }
+  const cards=[]; let stray=0;
+  for(const lines of cols){
+    let cur=null, last=-1;
+    for(const ln of lines){
+      const price=pkgPriceLine(ln.t), head=!price&&pkgIsHead(ln.t), gap=ln.r-last-1;
+      last=ln.r;
+      // A second card further down the same column: the one above is already
+      // priced, there is clear air, and this line is a name.
+      if(!cur||((cur.prices.length||cur.quoted)&&gap>=3&&!price&&!head)){
+        // The top line of a column is its name even when it reads like a
+        // list heading ("FLEET DETAILING SERVICES"); a price with no name
+        // above it belongs to nothing.
+        if(price){ stray++; continue; }
+        cur={title:ln.t,body:[],prices:[],quoted:false};
+        cards.push(cur);
+        continue;
+      }
+      if(price) cur.prices.push(price);
+      else if(head) cur.body.push({k:'head',t:ln.t});
+      else {
+        if(PKG_QUOTED.test(ln.t)) cur.quoted=true;
+        cur.body.push({k:'line',t:ln.t});
+      }
+    }
+  }
+  return {cards,stray};
+}
+function pkgDescribe(body){
+  const out=[]; let inList=false;
+  for(const b of body){
+    if(b.k==='head'){
+      // Close the list above so the next heading does not read as its last item.
+      if(inList&&out.length&&!/[.!?:]$/.test(out[out.length-1])) out[out.length-1]+='.';
+      out.push(b.t.replace(/[:\s]+$/,'')+':'); inList=true;
+    }
+    else if(inList) out.push('\u2022 '+b.t);
+    else out.push(/[.!?:]$/.test(b.t)?b.t:b.t+'.');
+  }
+  return out.join(' ').replace(/\s{2,}/g,' ').trim();
+}
+function pkgMoney(n){ return '$'+(Number.isInteger(n)?String(n):n.toFixed(2)); }
+// parts: [{name, raw}] - one per sheet. Returns product rows with ._cards.
+function convertPackageCards(parts){
+  const st={files:0,cards:0,addons:0,points:0,ranges:0,perUnit:0,quoted:0,noPrice:0,stray:0,
+            relabelled:[],dupFiles:[],notRead:[],amountsIn:0,amountsOut:0};
+  const sheets=[], seen={};
+  for(const p of parts){
+    if(!pkgCardSheet(p.raw)){ st.notRead.push(p.name); continue; }
+    const rd=pkgReadCards(p.raw,p.name);
+    if(!rd.cards.length){ st.notRead.push(p.name); continue; }
+    // The same sheet sent twice under two names is one catalog, not two.
+    const sig=JSON.stringify(rd.cards);
+    if(seen[sig]){ st.dupFiles.push({name:p.name,of:seen[sig]}); continue; }
+    seen[sig]=p.name;
+    st.files++; st.stray+=rd.stray;
+    for(const r of (p.raw||[])) for(const c of (r||[])){
+      const pl=pkgPriceLine(cl(c)); if(pl) st.amountsIn+=pl.hi!==null?2:1;
+    }
+    sheets.push({name:p.name,cat:pkgCategory(p.name),cards:rd.cards});
+  }
+  // Size labels, counted across every package in the drop.
+  const count={};
+  const isAddon=c=>PKG_ADDON.test(cl(c.title));
+  const sizeLabel=pl=>(PKG_LABEL_GENERIC.test(pl.label)||PKG_LABEL_FROM.test(pl.label))?'':pkgTitleCase(pl.label);
+  for(const s of sheets) for(const c of s.cards){
+    if(isAddon(c)) continue;
+    for(const pl of c.prices){ const l=sizeLabel(pl); if(l) count[l]=(count[l]||0)+1; }
+  }
+  const fix={};
+  for(const l of Object.keys(count)){
+    if(count[l]>1) continue;
+    let best=null;
+    for(const m of Object.keys(count)){
+      if(m===l||count[m]<3) continue;
+      const d=pkgEditDistance(l.toLowerCase(),m.toLowerCase());
+      if(d<=1&&(!best||count[m]>count[best])) best=m;
+    }
+    if(best) fix[l]=best;
+  }
+  const out=[];
+  for(const s of sheets){
+    const recase=s.cards.some(c=>!isAddon(c)&&pkgShouting(c.title));
+    // Packages first, then the sheet's add-ons, wherever the add-on column sits.
+    for(const c of s.cards.filter(c=>!isAddon(c)).concat(s.cards.filter(isAddon))){
+      const note=pkgDescribe(c.body);
+      if(isAddon(c)){
+        // The heading's own remark ("These add ons are for all of the detail
+        // packages") is the only description an add-on line has.
+        const cat=(s.cat.replace(/\s*packages?$/i,'')+' Add-Ons').trim();
+        const desc=note.replace(/^\(\s*/,'').replace(/\s*\)\.?$/,'');
+        for(const pl of c.prices){
+          if(!pl.label){ st.stray++; continue; }
+          out.push(['service',cat,pkgShouting(pl.label)?pkgTitleCase(pl.label):pl.label,desc,'',fmtPrice(pl.lo),'','true','','']);
+          st.addons++; st.points++; st.amountsOut++;
+        }
+        continue;
+      }
+      st.cards++;
+      const name=(recase?pkgTitleCase(c.title):cl(c.title)).replace(/[:\s]+$/,'');
+      const labels=[], prices=[], lead=[];
+      for(const pl of c.prices){
+        if(pl.hi!==null){
+          labels.push('From','Up to'); prices.push(pl.lo,pl.hi);
+          lead.push('Priced '+pkgMoney(pl.lo)+'\u2013'+pkgMoney(pl.hi)+(pl.unit?' per '+pl.unit:'')+'.');
+          st.ranges++; st.amountsOut+=2;
+          continue;
+        }
+        let l=sizeLabel(pl);
+        if(fix[l]){ st.relabelled.push(pl.label+' \u2192 '+fix[l]); l=fix[l]; }
+        if(PKG_LABEL_FROM.test(pl.label)) l='Starting at';
+        if(pl.unit){
+          const per=/^(ft|foot|feet)$/.test(pl.unit)?'Per foot':'Per hour';
+          l=l?(l+' \u2014 '+per.toLowerCase()):per;
+          st.perUnit++;
+        }
+        labels.push(l.replace(/;/g,',')); prices.push(pl.lo); st.amountsOut++;
+      }
+      if(!prices.length){
+        prices.push(0);
+        if(c.quoted){ labels.push('Quoted'); st.quoted++; }
+        else { labels.push(''); st.noPrice++; }
+      }
+      st.points+=prices.length;
+      const multi=prices.length>1;
+      const desc=[lead.join(' '),note].filter(Boolean).join(' ');
+      out.push(['service',s.cat,name,desc,
+        multi?labels.map((l,i)=>l||('Option '+(i+1))).join('; '):(labels[0]||''),
+        prices.map(fmtPrice).join('; '),'','true','','']);
+    }
+  }
+  out._cards=st;
+  if(st.noPrice) out._noPrice=st.noPrice;
+  return out;
+}
+function processCardSheets(parts){
+  hideError();
+  let rows;
+  try{ rows=convertPackageCards(parts); }
+  catch(err){ showError('Conversion error: '+err.message); return; }
+  const st=rows._cards;
+  if(!rows.length){ showError('No packages could be read from '+(parts.length===1?'that sheet':'those sheets')+'.'); return; }
+  currentKind='products';
+  convertedRows=rows;
+  currentFilename=parts.map(p=>p.name).join(' + ');
+  sourcePlatformName='Package price sheet';
+  showOriginName();
+  fillCategories(rows);
+  const L=n=>n.toLocaleString(), S=n=>n===1?'':'s';
+  const gaps=[];
+  gaps.push(L(st.cards)+' package'+S(st.cards)+(st.addons?' and '+L(st.addons)+' add-on'+S(st.addons):'')+
+    ' from '+L(st.files)+' sheet'+S(st.files)+' \u2014 '+L(st.points)+' price point'+S(st.points));
+  if(st.dupFiles.length) gaps.push('NOT imported: '+st.dupFiles.map(d=>d.name+' is an exact copy of '+d.of).join('; ')+
+    ' \u2014 the shop sent the same sheet under two names, ask for the right one');
+  if(st.notRead.length) gaps.push('NOT read (not a package sheet): '+st.notRead.join(', '));
+  if(st.ranges) gaps.push(L(st.ranges)+' priced as a range \u2014 imported as two price points, \u201cFrom\u201d and \u201cUp to\u201d');
+  if(st.perUnit) gaps.push(L(st.perUnit)+' priced per foot or per hour \u2014 the price point is the rate, not a total');
+  if(st.quoted) gaps.push(L(st.quoted)+' custom-priced \u2014 imported at $0.00 on a price point labelled \u201cQuoted\u201d');
+  if(st.noPrice) gaps.push(L(st.noPrice)+' with no price in the sheet \u2014 imported at $0.00');
+  if(st.relabelled.length) gaps.push(L(st.relabelled.length)+' size label'+S(st.relabelled.length)+' brought into line with the other packages ('+st.relabelled.join(', ')+')');
+  if(st.stray) gaps.push(L(st.stray)+' cell'+S(st.stray)+' that belonged to no package '+(st.stray===1?'was':'were')+' left out \u2014 check the sheet');
+  if(st.amountsIn!==st.amountsOut) gaps.push('CHECK: the sheet'+S(st.files)+' hold'+(st.files===1?'s':'')+' '+L(st.amountsIn)+' dollar amounts and '+L(st.amountsOut)+' reached a service');
+  showDetected(sourcePlatformName, rows.length, 0, gaps.join(' \u00b7 '));
+  showPreview(rows);
+  setImportModeUI();
 }
 
 // ─── Jobs import (Urable jobs export format) ────────────────────────────────
@@ -7557,6 +7875,9 @@ function processRaw(raw, filename){
   // QuickBooks Online's Customer Contact List sits under a three-line title
   // block the one-row rule below cannot clear, and ends in a timestamp line.
   raw=qbcShape(raw);
+  // A price menu typed into a sheet has no header row to find, so it has to be
+  // recognised before any of the header logic below gets a turn at it.
+  if(expectedKind==='products'&&pkgCardSheet(raw)) return processCardSheets([{name:filename,raw}]);
   // A title row above the headers: Jobber writes "... export", a shop's own
   // workbook writes "Leads from Cody's Car Care". One filled cell over a row
   // with several is a title either way.
