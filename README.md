@@ -58,7 +58,8 @@ After either, wait 60–90s, then verify with a cache-busted URL
   (current + legacy single-price), tiered-variant sheets, generic services sheets,
   and hand-typed price menus (one package per column, prices written as
   "COUPE $200" / "$17 ft" / "$180-220") — drop all of a shop's menu sheets
-  together.
+  together — and price sheets made of small tables stacked under their own
+  titles (PPF / Ceramic / Tint / Detailing, vehicles on one side).
 - **Jobs:** Urable jobs export, Detail Bookie all-jobs export, Detail Bookie
   tickets.
 

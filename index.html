@@ -2456,6 +2456,7 @@ function processBundle(parts, kind){
     // detailing, boats, coatings. They are one catalog; read them together so
     // size labels are compared across all of it and a sheet sent twice is seen.
     if(parts.some(p=>pkgCardSheet(p.raw))) return processCardSheets(parts);
+    if(parts.some(p=>pgridSheet(p.raw))) return processPriceGrid(parts);
     showError('Drop one services/products export here \u2014 or, for OrbisX, the invoices file together with its Packages, Services and Calendar Events files so the categories come across.');
     return;
   }
@@ -2576,7 +2577,7 @@ function cleanPrice(v){
 }
 // Price format for the CSV output. Urable's importer recognizes $-formatted
 // values; flip PRICE_DOLLAR to false to emit plain numbers instead.
-const BUILD='2026-12-10a package-cards';
+const BUILD='2026-12-10b price-grids';
 const PRICE_DOLLAR=true;
 
 // A job line can carry its own amount, independent of the catalog entry's price
@@ -3433,6 +3434,262 @@ function processCardSheets(parts){
   if(st.stray) gaps.push(L(st.stray)+' cell'+S(st.stray)+' that belonged to no package '+(st.stray===1?'was':'were')+' left out \u2014 check the sheet');
   if(st.amountsIn!==st.amountsOut) gaps.push('CHECK: the sheet'+S(st.files)+' hold'+(st.files===1?'s':'')+' '+L(st.amountsIn)+' dollar amounts and '+L(st.amountsOut)+' reached a service');
   showDetected(sourcePlatformName, rows.length, 0, gaps.join(' \u00b7 '));
+  showPreview(rows);
+  setImportModeUI();
+}
+
+// ─── Price grids ────────────────────────────────────────────────────────────
+// Colin Abel (Boulder Auto Detail) could not get a catalog out of Fieldd, so
+// he typed one: a single sheet of small tables stacked down the page, each
+// under its own title - PPF, Ceramic Coating, Tint, Detailing. A table is a
+// row of headings and a few rows of bare prices, and the tool had nothing for
+// it: there is no one header row for the sheet, so it went to the customer
+// mapper.
+//
+// Three things about these tables are not uniform, and each decides what a
+// service is:
+//
+//  - Which way the table runs. "PPF" lists packages across the top and
+//    vehicles down the side; "Ceramic Coating" lists vehicles across the top
+//    and packages down the side. The vehicle is the price point either way,
+//    so the side that reads as vehicle sizes is found and the other side
+//    becomes the services. A table with no vehicle side - tint, films across
+//    and windows down - keeps rows as services.
+//  - A row priced once in a table of several columns. "Wheel & Caliper $650"
+//    under "Car / Small SUV | Large SUV / Truck" is one flat price, and "Hand
+//    Wash Only $75" at the foot of the detailing table is not a sixth vehicle
+//    size. Such a row is its own single-price service.
+//  - "A La Carte" under a table. Under PPF it is a plain list (Front Bumper
+//    $850); under Tint its rows sit in the film columns of the table above
+//    (Windshield: Air 80 $275, ATC NA, CTX $275, IRX $325). It takes the
+//    table's headings only when its rows fill several of those columns.
+//
+// A service is named "<table title>: <heading>" - "Ceramic Coating: Bronze" -
+// because the heading alone is not a name: this sheet has a Bronze in two
+// tables, and Urable matches catalog entries by name.
+//
+// Cells are read as prices only when they say so: "$1,395.00", "$75 each",
+// "$325–$450", "6000 and up". "NA" is an absent price, not a zero. A heading
+// reading "Add ons" opens a name/price list beside the table; a line there
+// with no price ("Turn off camper for online booking") is an instruction to
+// whoever sets the account up, and is shown to them rather than imported.
+const PG_NA=/^(n\/?a|none|-+|—|tbd)$/i;
+const PG_UP=/^(and\s+up|&\s*up|\+|and\s+above|or\s+more)$/i;
+const PG_SIZE=/\b(cars?|coupes?|sedans?|suvs?|trucks?|vans?|minivans?|wagons?|campers?|rvs?|motorcycles?|boats?|crossovers?|hatchbacks?|pickups?|vehicles?|small|medium|mid-?size|large|full-?size|compact|xl|[234]-?door|[23]-?row)\b/i;
+function pgCell(t){
+  const s=cl(t);
+  if(!s) return null;
+  if(PG_NA.test(s)) return {na:true};
+  const m=s.match(/^(\$)?\s*([\d,]+(?:\.\d{1,2})?)\s*(?:(?:-|–|—|to)\s*\$?\s*([\d,]+(?:\.\d{1,2})?))?\s*(.*)$/);
+  if(!m) return null;
+  const tail=cl(m[4]), from=PG_UP.test(tail);
+  if(!m[1]&&!from) return null;                    // a bare number is not a price
+  const lo=parseFloat(m[2].replace(/,/g,''));
+  if(isNaN(lo)) return null;
+  let hi=m[3]?parseFloat(m[3].replace(/,/g,'')):null;
+  if(hi!==null&&(isNaN(hi)||hi<=lo)) hi=null;
+  let label='';
+  if(tail&&!from){ if(pkgWords(tail).length>4) return null; label=tail; }
+  return {lo,hi,from,label};
+}
+// The sheet as blocks: {section, header:{col:name}|null, optional, addCol,
+// rows:[{label,cells:[{c,p}],texts:[…]}], side:[{name,p,note}]}.
+function pgParse(raw){
+  const G=(raw||[]).map(r=>(r||[]).map(c=>cl(c)));
+  const blocks=[], notes=[]; let stray=0;
+  let section='', header=null, mainHeader=null, addCol=-1, sub=false, cur=null, prevData=false;
+  const info=i=>{
+    const r=G[i]||[], rest=[];
+    r.forEach((t,c)=>{ if(c>0&&t) rest.push({c,t,p:pgCell(t)}); });
+    return {c0:r[0]||'',rest,priced:rest.filter(x=>x.p&&!x.p.na),texts:rest.filter(x=>!x.p),any:!!(r[0]||rest.length)};
+  };
+  const nextFilled=i=>{ for(let j=i+1;j<G.length;j++) if(info(j).any) return info(j); return null; };
+  const isHeader=x=>!!x&&!x.priced.length&&x.texts.length>=2;
+  for(let i=0;i<G.length;i++){
+    const x=info(i);
+    if(!x.any){ prevData=false; continue; }
+    if(x.c0&&!x.rest.length){
+      const nx=nextFilled(i);
+      if(PKG_ADDON.test(x.c0)){ sub=true; cur=null; prevData=false; continue; }
+      // A name with nothing filled in, straight under priced rows of a table
+      // ("Truck" at the foot of the tint table) is a row, not the next title.
+      if(prevData&&cur&&cur.header&&!isHeader(nx)){ cur.rows.push({label:x.c0,cells:[],texts:[]}); continue; }
+      section=x.c0; header=null; mainHeader=null; addCol=-1; sub=false; cur=null; prevData=false;
+      continue;
+    }
+    if(isHeader(x)){
+      const nx=nextFilled(i);
+      if(nx&&nx.priced.length){
+        if(x.c0) section=x.c0;
+        header={}; addCol=-1; sub=false;
+        for(const h of x.texts){
+          if(addCol<0&&PKG_ADDON.test(h.t)) addCol=h.c;
+          else if(addCol<0) header[h.c]=h.t;
+        }
+        mainHeader=header; cur=null; prevData=false;
+        continue;
+      }
+    }
+    if(!cur){
+      cur={section,header:sub?mainHeader:header,optional:sub,addCol:sub?-1:addCol,rows:[],side:[]};
+      blocks.push(cur);
+    }
+    let cells=x.rest;
+    if(cur.addCol>=0){
+      const r=G[i], name=r[cur.addCol]||'', p=pgCell(r[cur.addCol+1]||''), note=r[cur.addCol+2]||'';
+      if(name){ if(p&&!p.na) cur.side.push({name,p,note}); else notes.push(name); }
+      cells=x.rest.filter(c=>c.c<cur.addCol);
+    }
+    const row={label:x.c0,cells:cells.filter(c=>c.p),texts:cells.filter(c=>!c.p).map(c=>c.t)};
+    if(!row.label){ if(row.cells.length||row.texts.length) stray++; }
+    else if(row.cells.length||row.texts.length||cur.header) cur.rows.push(row);
+    prevData=true;
+  }
+  return {blocks,notes,stray};
+}
+// Only a sheet whose tables are mostly prices. An invoice or jobs export also
+// has two money columns per row, and must not be read as a price list.
+function pgridSheet(raw){
+  if(!raw||!raw.length) return false;
+  const content=raw.filter(r=>(r||[]).some(c=>cl(c)));
+  if(!content.length) return false;
+  if(detectProductPlatform('',content[0])||detectPlatform('',content[0],raw)) return false;
+  if(content[0].filter(c=>cl(c)).length===1&&content[1]&&
+     (detectProductPlatform('',content[1])||detectPlatform('',content[1],raw.slice(raw.indexOf(content[1]))))) return false;
+  const ps=pgParse(raw);
+  let rows=0, wide=0, priceCells=0, otherCells=0;
+  for(const b of ps.blocks){
+    if(!b.header||b.optional) continue;
+    for(const r of b.rows){
+      rows++;
+      if(r.cells.filter(c=>!c.p.na).length>=2) wide++;
+      priceCells+=r.cells.length; otherCells+=r.texts.length;
+    }
+  }
+  return wide>=1&&rows<=300&&priceCells>=4&&priceCells>=(priceCells+otherCells)*0.7;
+}
+function pgCap(s){ const t=cl(s); return t?t.charAt(0).toUpperCase()+t.slice(1):''; }
+function convertPriceGrid(parts){
+  const st={files:0,tables:0,services:0,addons:0,points:0,ranges:0,from:0,flat:[],noPrice:[],notes:[],notRead:[],stray:0,amountsIn:0,amountsOut:0};
+  const out=[];
+  const row=(cat,name,desc,labels,prices)=>{
+    if(!prices.length){ prices=[0]; labels=['']; }
+    const multi=prices.length>1;
+    out.push(['service',cat,name.replace(/\s+/g,' ').trim(),desc,
+      multi?labels.map((l,i)=>(l||('Option '+(i+1))).replace(/;/g,',')).join('; '):(labels[0]||'').replace(/;/g,','),
+      prices.map(fmtPrice).join('; '),'','true','','']);
+    st.points+=prices.length;
+  };
+  // One cell -> the price points it stands for, under a base label.
+  const points=(p,base,labels,prices)=>{
+    if(p.hi!==null){
+      labels.push(base?base+' (from)':'From', base?base+' (up to)':'Up to'); prices.push(p.lo,p.hi);
+      st.ranges++; st.amountsOut+=2; return;
+    }
+    if(p.from){ labels.push(base?base+' (starting at)':'Starting at'); st.from++; }
+    else labels.push(base);
+    prices.push(p.lo); st.amountsOut++;
+  };
+  for(const part of parts){
+    if(!pgridSheet(part.raw)){ st.notRead.push(part.name); continue; }
+    st.files++;
+    for(const r of (part.raw||[])) for(const c of (r||[])){ const p=pgCell(c); if(p&&!p.na) st.amountsIn+=p.hi!==null?2:1; }
+    const ps=pgParse(part.raw), fileCat=pkgCategory(part.name);
+    st.stray+=ps.stray;
+    for(const n of ps.notes) st.notes.push(n);
+    for(const b of ps.blocks){
+      const cat=cl(b.section)||fileCat, pre=cl(b.section)?cl(b.section)+': ':'';
+      let hdr=b.header;
+      if(b.optional){
+        const filling=b.rows.filter(r=>r.cells.filter(c=>c.p.na||!c.p.label).length>=2).length;
+        if(!hdr||filling*2<=b.rows.length) hdr=null;
+      }
+      if(!hdr){
+        // A plain list: name, then one or more prices that may carry their own
+        // words ("$75 each", "$255 all 4").
+        for(const r of b.rows){
+          const cells=r.cells.filter(c=>!c.p.na), labels=[], prices=[];
+          const anyLabel=cells.some(c=>c.p.label);
+          for(const c of cells){
+            const base=c.p.label?pgCap(c.p.label):(anyLabel&&cells.length>1?cl(r.label):'');
+            points(c.p,base,labels,prices);
+          }
+          if(!prices.length) st.noPrice.push(pre+r.label);
+          row(cat,pre+r.label,r.texts.join(' '),labels,prices);
+          st.services++;
+        }
+      } else {
+        st.tables++;
+        const cols=Object.keys(hdr).map(Number).sort((a,b)=>a-b);
+        const live=r=>r.cells.filter(c=>!c.p.na);
+        const wide=b.rows.filter(r=>live(r).length>=2);
+        const colSized=cols.filter(c=>PG_SIZE.test(hdr[c])).length>=cols.length*0.8;
+        const rowsArePoints=!colSized&&wide.length>=1&&wide.filter(r=>PG_SIZE.test(r.label)).length>=wide.length*0.8;
+        // Priced once, in the first column of a wider table: a flat price.
+        const flat=r=>cols.length>=2&&live(r).length===1&&live(r)[0].c===cols[0]&&!r.cells.some(c=>c.p.na)&&
+                      !(rowsArePoints&&PG_SIZE.test(r.label));
+        if(rowsArePoints){
+          const grid=b.rows.filter(r=>!flat(r)&&live(r).length);
+          for(const c of cols){
+            const labels=[], prices=[];
+            for(const r of grid){ const cell=r.cells.find(x=>x.c===c&&!x.p.na); if(cell) points(cell.p,cl(r.label),labels,prices); }
+            if(!prices.length) continue;
+            row(cat,pre+hdr[c],'',labels,prices); st.services++;
+          }
+        } else {
+          for(const r of b.rows){
+            if(flat(r)) continue;
+            const labels=[], prices=[];
+            for(const cell of r.cells.filter(x=>!x.p.na).sort((a,b)=>a.c-b.c)) points(cell.p,cl(hdr[cell.c]||''),labels,prices);
+            if(!prices.length) st.noPrice.push(pre+r.label);
+            row(cat,pre+r.label,r.texts.join(' '),labels,prices); st.services++;
+          }
+        }
+        for(const r of b.rows.filter(flat)){
+          const labels=[], prices=[];
+          points(live(r)[0].p,'',labels,prices);
+          row(cat,pre+r.label,r.texts.join(' '),labels,prices);
+          st.services++; st.flat.push(pre+cl(r.label));
+        }
+      }
+      for(const s of b.side){
+        const labels=[], prices=[];
+        points(s.p,'',labels,prices);
+        row((cat+' Add-Ons').trim(),s.name,s.note,labels,prices);
+        st.addons++;
+      }
+    }
+  }
+  out._grid=st;
+  if(st.noPrice.length) out._noPrice=st.noPrice.length;
+  return out;
+}
+function processPriceGrid(parts){
+  hideError();
+  let rows;
+  try{ rows=convertPriceGrid(parts); }
+  catch(err){ showError('Conversion error: '+err.message); return; }
+  const st=rows._grid;
+  if(!rows.length){ showError('No services could be read from '+(parts.length===1?'that sheet':'those sheets')+'.'); return; }
+  currentKind='products';
+  convertedRows=rows;
+  currentFilename=parts.map(p=>p.name).join(' + ');
+  sourcePlatformName='Price sheet';
+  showOriginName();
+  fillCategories(rows);
+  const L=n=>n.toLocaleString(), S=n=>n===1?'':'s';
+  const gaps=[];
+  gaps.push(L(st.services)+' service'+S(st.services)+(st.addons?' and '+L(st.addons)+' add-on'+S(st.addons):'')+
+    ' from '+L(st.tables)+' price table'+S(st.tables)+' — '+L(st.points)+' price point'+S(st.points));
+  if(st.notes.length) gaps.push('NOTE in the sheet, not imported — do it by hand: '+st.notes.map(n=>'“'+n+'”').join('; '));
+  if(st.notRead.length) gaps.push('NOT read (not a price sheet): '+st.notRead.join(', '));
+  if(st.noPrice.length) gaps.push(L(st.noPrice.length)+' with no price in the sheet — imported at $0.00 ('+st.noPrice.join(', ')+')');
+  if(st.flat.length) gaps.push(L(st.flat.length)+' priced once inside a wider table — imported as one flat price ('+st.flat.join(', ')+')');
+  if(st.from) gaps.push(L(st.from)+' “and up” price'+S(st.from)+' — the price point is the starting price and says so');
+  if(st.ranges) gaps.push(L(st.ranges)+' priced as a range — imported as two price points, “From” and “Up to”');
+  if(st.stray) gaps.push(L(st.stray)+' row'+S(st.stray)+' with prices but no name '+(st.stray===1?'was':'were')+' left out — check the sheet');
+  if(st.amountsIn!==st.amountsOut) gaps.push('CHECK: the sheet'+S(st.files)+' hold'+(st.files===1?'s':'')+' '+L(st.amountsIn)+' prices and '+L(st.amountsOut)+' reached a service');
+  showDetected(sourcePlatformName, rows.length, 0, gaps.join(' · '));
   showPreview(rows);
   setImportModeUI();
 }
@@ -7878,6 +8135,8 @@ function processRaw(raw, filename){
   // A price menu typed into a sheet has no header row to find, so it has to be
   // recognised before any of the header logic below gets a turn at it.
   if(expectedKind==='products'&&pkgCardSheet(raw)) return processCardSheets([{name:filename,raw}]);
+  // Same for a sheet of small price tables stacked under their own titles.
+  if(expectedKind==='products'&&pgridSheet(raw)) return processPriceGrid([{name:filename,raw}]);
   // A title row above the headers: Jobber writes "... export", a shop's own
   // workbook writes "Leads from Cody's Car Care". One filled cell over a row
   // with several is a title either way.
