@@ -168,6 +168,7 @@ tbody tr:last-child td{border-bottom:none}
         <span class="platform-tag">Housecall Pro</span>
         <span class="platform-tag">Google Calendar + Square</span>
         <span class="platform-tag">Detail Bookie</span>
+        <span class="platform-tag">TintWiz projects</span>
         <span class="platform-tag any">More formats coming</span>
       </div>
     </div>
@@ -2577,7 +2578,7 @@ function cleanPrice(v){
 }
 // Price format for the CSV output. Urable's importer recognizes $-formatted
 // values; flip PRICE_DOLLAR to false to emit plain numbers instead.
-const BUILD='2026-12-10b price-grids';
+const BUILD='2026-12-16a tintwiz-projects';
 const PRICE_DOLLAR=true;
 
 // A job line can carry its own amount, independent of the catalog entry's price
@@ -6118,6 +6119,240 @@ function convertDetailPilot(data){
   return jobs;
 }
 
+// ─── TintWiz projects export ────────────────────────────────────────────────
+// EMRLD Autostyling's history came out of TintWiz as "wiz_projects_….csv":
+// one row per project, 39 columns, the whole pipeline in one file - leads
+// that never booked, installs on the calendar, and work that is paid for.
+// The tool already reads TintWiz contacts and TintWiz services; this is the
+// jobs side, and five things in it are not what they look like.
+//
+//  - There is ONE money figure per project and no price per service. "price"
+//    is the project's; "services" is a comma-joined list of names. Lines are
+//    an even split of the total, exactly as the Detail Bookie CSV is handled:
+//    the job total is real, the per-line figures are arithmetic.
+//  - "services" is half catalog, half free text. A tint line carries its
+//    shade after a dash - "CERAMIC Full Windshield - 70" - and a shade note
+//    can hold a comma of its own: "… - 15 front, 35 rear". Split blindly that
+//    is 164 "services" across 225 projects, including one called "35 rear".
+//    The shade is taken off the name and kept in the job notes, where a tint
+//    shop needs it for a redo, which leaves about a hundred names.
+//  - "status" is TintWiz's pipeline stage, not a job state. Paid in Full is
+//    the only one that says money arrived. Install Scheduled says a date was
+//    set and nothing more - 40 of EMRLD's 49 are in the past. Those are
+//    imported as done and UNPAID: a payment cannot be deleted through the
+//    API, so a job wrongly left unpaid is one click to fix and a job wrongly
+//    marked paid is not.
+//  - "invoice_total" can disagree with "price" (6 of the 52 invoiced rows).
+//    An invoice that actually went out is what the customer was asked for and
+//    wins; one still marked Not-Sent is a draft and does not.
+//  - "scheduled_at" times are not the shop's. Every one of 148 falls between
+//    02:00 and 13:00, most at 03:00, and the earliest moves from 03:00 to
+//    02:00 once the clocks change - the appointment time has had the
+//    shop's UTC offset taken off it twice. The DATE survives that; the hour
+//    does not, and putting it back needs the shop's time zone, which the file
+//    does not carry. A job that lands an hour off looks right and is wrong,
+//    so every job is imported all-day on its date, and the upcoming ones say
+//    why. "created_at" is unaffected.
+function twpKind(headerRow){
+  const h=(headerRow||[]).map(x=>cl(x).replace(/^\ufeff/,'').toLowerCase());
+  const has=n=>h.includes(n);
+  return (has('contact_name')&&has('contact_code')&&has('services')&&has('status')&&
+          has('scheduled_at')&&has('price'))?'projects':'';
+}
+// Pipeline stage -> what it means for a job. 'open' stages are decided by date.
+const TWP_STAGE={
+  'paid in full':'paid',
+  'invoice sent':'open','pending invoice':'open','install scheduled':'open',
+  'pending install schedule':'quote','pending consult schedule':'quote',
+  'proposal sent':'quote','consult scheduled':'quote','pending proposal':'quote'
+};
+const TWP_SHADE=/^(.*\S)\s+-\s+(\d{1,2}\s*%?(?:[\s,].*)?)$/;
+const TWP_SHADE_MORE=/^\d{1,2}\s*%?(?:\s+(?:front|rear|back|sides?|doors?|all|windshield|visor|around|on)\b.*|$)/i;
+const TWP_PLACE_MORE=/^(?:rear|front|back|sides?|doors?|windshield)\b/i;
+// "A - 15 front, 35 rear, B - 50, C" -> [{name:A,shade:'15 front, 35 rear'},
+// {name:B,shade:'50'},{name:C,shade:''}]
+function twpServices(cell){
+  const out=[];
+  for(const frag of cl(cell).split(/\s*,\s*/)){
+    const t=cl(frag);
+    if(!t) continue;
+    const prev=out[out.length-1];
+    if(prev&&(/^(?:and|&)\s/i.test(t)||
+       (prev.shade&&(TWP_SHADE_MORE.test(t)||(TWP_PLACE_MORE.test(t)&&t.split(/\s+/).length<=3))))){
+      if(prev.shade) prev.shade+=', '+t; else prev.name+=', '+t;
+      continue;
+    }
+    const m=t.match(TWP_SHADE);
+    out.push(m?{name:m[1],shade:cl(m[2])}:{name:t,shade:''});
+  }
+  return out;
+}
+// "2026-11-06 10:00:00" -> {y,m,d,hh,mi}. Read apart rather than through
+// Date.parse: the hour is deliberately not trusted (see above).
+function twpStamp(v){
+  const m=/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/.exec(cl(v));
+  if(!m) return null;
+  return {y:+m[1],m:+m[2],d:+m[3],hh:m[4]===undefined?null:+m[4],mi:m[5]===undefined?0:+m[5]};
+}
+// Noon, so the job sits on its own date whichever time zone the person
+// running the import and the shop happen to be in.
+function twpNoon(s){ return new Date(s.y,s.m-1,s.d,12,0,0,0).getTime(); }
+function convertTintWizProjects(data){
+  const st={rows:0,noCustomer:0,leadsEmpty:0,
+            completed:0,scheduled:0,quotes:0,cancelled:0,
+            paidFull:0,paidStatusOnly:0,partial:0,unpaidDone:0,unpaidDoneCents:0,
+            staleScheduled:0,staleScheduledCents:0,
+            moneyDiffer:0,moneyDifferCents:0,zeroMoney:0,noServiceNames:0,
+            shades:0,svcNames:0,lines:0,datedByCreated:0,noDate:0,mobile:0,
+            unknownStage:0,subtotalCents:0,paidCents:0,stages:{}};
+  const jobs=[], seenSvc={};
+  const now=new Date(), today=new Date(now.getFullYear(),now.getMonth(),now.getDate(),0,0,0,0).getTime();
+  for(const r of data){
+    st.rows++;
+    const name=cl(r['contact_name'])||cl(r['contact_company']);
+    if(!name){ st.noCustomer++; continue; }
+    const rawStage=cl(r['status']);
+    st.stages[rawStage||'(blank)']=(st.stages[rawStage||'(blank)']||0)+1;
+    const invNo=cl(r['invoice']), invStatus=cl(r['invoice_status']);
+    const priceC=moneyCents(r['price']), invC=moneyCents(r['invoice_total']);
+    const svc=twpServices(r['services']);
+
+    // A lead with nothing on it - no service, no figure - is a contact, not a
+    // job. Urable refuses a job with no line item anyway.
+    if(!svc.length&&!priceC&&!invC){ st.leadsEmpty++; continue; }
+
+    // ── money ──
+    const issued=!!invNo&&!!invStatus&&!/^not[\s-]*sent$/i.test(invStatus);
+    const amount=(issued&&invC>0)?invC:(priceC||invC);
+    const differs=priceC>0&&invC>0&&priceC!==invC;
+    if(differs){ st.moneyDiffer++; st.moneyDifferCents+=Math.abs(priceC-invC); }
+    if(!amount) st.zeroMoney++;
+
+    // ── when ──
+    const sched=twpStamp(r['scheduled_at'])||twpStamp(r['first_install_at']);
+    const created=twpStamp(r['created_at']);
+    let start=sched?twpNoon(sched):null;
+
+    // ── stage -> status ──
+    let kind=TWP_STAGE[rawStage.toLowerCase()];
+    if(!kind){
+      if(/cancel|lost|declin|dead|reject/i.test(rawStage)) kind='canceled';
+      else if(/paid/i.test(rawStage)&&!/unpaid|not paid/i.test(rawStage)) kind='paid';
+      else { kind=sched?'open':'quote'; if(rawStage) st.unknownStage++; }
+    }
+    let status, stale=false, byCreated=false;
+    if(kind==='canceled') status='canceled';
+    else if(kind==='quote') { status='quote'; start=null; }
+    else if(kind==='paid') status='completed';
+    else if(start!==null&&start>=today) status='scheduled';
+    else { status='completed'; stale=/scheduled/i.test(rawStage)&&start!==null; }
+    // Finished work with no install date on it: the day the project was
+    // opened is the only date the row has.
+    if(status==='completed'&&start===null){
+      if(created){ start=twpNoon(created); byCreated=true; st.datedByCreated++; }
+      else st.noDate++;
+    }
+
+    // ── paid ──
+    // Paid in Full is the shop's own statement and is taken at its word. An
+    // invoice marked Paid is the same statement made on the invoice. "Partial"
+    // names no figure, so nothing is recorded for it.
+    let paid=0;
+    const invPaid=/^paid$/i.test(invStatus), invPartial=/^partial/i.test(invStatus);
+    if(status!=='canceled'&&status!=='quote'&&(kind==='paid'||invPaid)){
+      paid=amount; st.paidFull++;
+      if(kind==='paid'&&invNo&&!invPaid) st.paidStatusOnly++;
+    } else if(invPartial&&status!=='canceled') st.partial++;
+    if(status==='completed'&&!paid&&amount){ st.unpaidDone++; st.unpaidDoneCents+=amount; }
+    if(stale){ st.staleScheduled++; st.staleScheduledCents+=amount; }
+
+    if(status==='completed') st.completed++;
+    else if(status==='scheduled') st.scheduled++;
+    else if(status==='quote') st.quotes++;
+    else st.cancelled++;
+    st.subtotalCents+=amount; st.paidCents+=paid;
+
+    // ── lines ──
+    let names=svc.map(x=>x.name);
+    if(!names.length){ names=['Imported service']; st.noServiceNames++; }
+    for(const n of names){ const k=n.toLowerCase(); if(!seenSvc[k]){ seenSvc[k]=1; st.svcNames++; } }
+    st.lines+=names.length;
+    const shades=svc.filter(x=>x.shade).map(x=>x.name+' — '+x.shade);
+    if(shades.length) st.shades++;
+
+    // ── where ──
+    const mobile=/^(yes|true|1)$/i.test(cl(r['is_mobile']));
+    let a1='',city='',state='',zip='';
+    const jobAddr=cl(r['address']), conAddr=cl(r['contact_address']);
+    const addr=(mobile&&jobAddr)?jobAddr:(/\d/.test(conAddr)?conAddr:(/\d/.test(jobAddr)?jobAddr:''));
+    if(addr){ [a1,city,state,zip]=splitUSAddress(addr); }
+    const field=mobile&&!!a1;
+    if(field) st.mobile++;
+
+    const boat=cl(r['boat']), veh=boat||cl(r['vehicle']);
+    const phone=usPhone(r['contact_phone']);
+    const phone2=usPhoneUsable(r['contact_phone2'])?usPhone(r['contact_phone2']):'';
+
+    // ── notes ──
+    const np=[];
+    const code=cl(r['code'])||cl(r['\ufeffcode']);
+    if(cl(r['first_note'])) np.push(cl(r['first_note']));
+    if(shades.length) np.push('Film shades: '+shades.join('; '));
+    if(differs) np.push('TintWiz project price '+fmtPrice(priceC/100)+', invoice '+fmtPrice(invC/100)+
+      (invStatus?' ('+invStatus+')':'')+' — imported at '+fmtPrice(amount/100)+
+      (issued?', what was invoiced':', the invoice was never sent'));
+    if(stale) np.push('TintWiz still said "'+rawStage+'" but the date had passed — imported as completed and UNPAID; mark it paid if it was');
+    if(invPartial&&!paid) np.push('TintWiz recorded a PARTIAL payment on the invoice, and the export carries no amount for it — imported unpaid, add what was actually collected');
+    if(kind==='paid'&&invNo&&!invPaid) np.push('TintWiz marks the project Paid in Full while its invoice still reads "'+(invStatus||'unpaid')+'" — imported as paid');
+    if(byCreated) np.push('No install date in TintWiz — dated by the day the project was created');
+    if(status==='scheduled'&&sched&&sched.hh!==null)
+      np.push('CONFIRM THE TIME: TintWiz exported '+String(sched.hh).padStart(2,'0')+':'+String(sched.mi).padStart(2,'0')+
+        ', but its export writes appointment times several hours early, so this is on the calendar as an all-day job');
+    if(status==='quote'&&sched) np.push('TintWiz had a date of '+cl(r['scheduled_at']).slice(0,10)+' on this');
+    if(status==='quote'&&created) np.push('Opened '+cl(r['created_at']).slice(0,10));
+    if(!amount) np.push('No price in TintWiz — imported at zero');
+    if(cl(r['contact_company'])&&cl(r['contact_company'])!==name) np.push('Company: '+cl(r['contact_company']));
+    if(phone2&&phone2!==phone) np.push('Alt phone: '+phone2);
+    if(mobile&&!field) np.push('Mobile job in TintWiz'+(jobAddr?' at '+jobAddr:''));
+    const ptype=cl(r['type']);
+    if(ptype&&!/^automotive$/i.test(ptype)) np.push('TintWiz project type: '+ptype);
+    for(const [col,label] of [['po_number','PO'],['installers','Installer'],['consultants','Consultant'],['assignees','Assigned to'],['tags','Tags']])
+      if(cl(r[col])) np.push(label+': '+cl(r[col]));
+    const stageBits=[rawStage,invStatus?'invoice '+invStatus:'',cl(r['proposal_status'])?'proposal '+cl(r['proposal_status']):''].filter(Boolean);
+    if(stageBits.length) np.push('TintWiz status: '+stageBits.join(' / '));
+
+    const n=names.length;
+    jobs.push({
+      // TintWiz's own project code. It reaches the job as "Imported job #…",
+      // which is what lets the same file be run twice without doubling it -
+      // and 53 of EMRLD's rows are quotes with no date, which the fallback
+      // signature (customer + start + subtotal) cannot tell apart.
+      num:code, srcRef:code?'TintWiz project '+code:'', status:status,
+      type:field?'field':'shop',
+      title:names[0]+(n>1?' +'+(n-1)+' more':''),
+      customer:{ name:name, email:cleanEmail(r['contact_email']), phone:phone,
+        a1:a1,a2:'',city:city,state:state,zip:zip,country:a1?countryFor(state,zip,phone):'' },
+      vehicles:veh?[veh]:[], vehiclesRaw:veh, vins:[], plates:[],
+      itemType:boat?'marine':'automotive',
+      completedAt:(status==='completed')?start:null,
+      updatedAt:start||(created?twpNoon(created):null),
+      lineItems:names, lineCats:names.map(()=>'Imported'), lineSizes:names.map(()=>''),
+      subtotal:amount,
+      perLineCents:Math.floor(amount/n),
+      firstLineCents:amount-Math.floor(amount/n)*(n-1),
+      adjustments:[],
+      start:start, end:start, dropOff:start, allDay:start!==null,
+      taxed:false, notes:np.join(' | ').slice(0,1900),
+      total:amount, paid:paid
+    });
+  }
+  jobs._tintwiz=st;
+  // One figure per project and free-text service names: nothing here is a
+  // category of the shop's, so unmatched services belong in Imported.
+  jobs._ownCategories=false;
+  return jobs;
+}
+
 // ─── Jobber visits report ───────────────────────────────────────────────────
 // Tweeked Rides sent two Jobber exports. The invoices report is the one the
 // tool already reads; the visits report is new, and the two divide cleanly:
@@ -8170,7 +8405,9 @@ function processRaw(raw, filename){
     const isJobber=!!jbInvKind(headerRow);
     // Detail Pilot bookings export: booking + payment status, one service, one price.
     const isDP=!isJobber&&!!dpKind(headerRow);
-    const isWorksheet=!isFieldd&&!isUrable&&!isHCP&&!isDB&&!isTicket&&!isAgenda&&!isJobber&&!isDP&&!!jwKind(headerRow);
+    // TintWiz projects export: the whole pipeline, one money figure per project.
+    const isTWP=!!twpKind(headerRow);
+    const isWorksheet=!isFieldd&&!isUrable&&!isHCP&&!isDB&&!isTicket&&!isAgenda&&!isJobber&&!isDP&&!isTWP&&!!jwKind(headerRow);
     // One OrbisX file on its own still works, with less in it: invoices alone
     // have no appointment times, the calendar alone has no line-item prices.
     const fk=fdInvKind(headerRow);
@@ -8209,14 +8446,14 @@ function processRaw(raw, filename){
       showError('That is the Fieldd card-payments report. It holds no services, so it cannot make jobs \u2014 drop it together with the Fieldd jobs export (and the invoices and quotes if you have them). It can only say what was collected on jobs that are in the same drop.');
       return;
     }
-    if(!isUrable&&!isDB&&!isTicket&&!isHCP&&!isAgenda&&!isFieldd&&!isWorksheet&&!isJobber&&!isDP){
+    if(!isUrable&&!isDB&&!isTicket&&!isHCP&&!isAgenda&&!isFieldd&&!isWorksheet&&!isJobber&&!isDP&&!isTWP){
       // The recurring-series half of an agenda export has the same detail
       // column but no times, so say what it is rather than calling it unknown.
       if(hl.includes('detalle_original')&&hl.includes('proxima_cita_pr')){
         showError('That is the recurring-series file on its own. It has no appointment times, so it cannot make jobs \u2014 drop it together with the appointments file (Agenda_Square_..._citas).');
         return;
       }
-      showError('This does not look like a supported jobs export. Supported: Urable jobs export, Housecall Pro jobs export, Google Calendar + Square agenda (appointments + series together), Detail Bookie all-jobs export, Detail Bookie ticket scrape, OrbisX (invoices + calendar events + payments), Fieldd (jobs + invoices + quotes + card payments), Jobber invoice report, Detail Pilot bookings export, and a hand-built jobs worksheet (First/Last Name, Vehicle, Service, Date, Start Time, Price or Deposit Paid + Balance Due). Send the file to Josh to get the format added.');
+      showError('This does not look like a supported jobs export. Supported: Urable jobs export, Housecall Pro jobs export, Google Calendar + Square agenda (appointments + series together), Detail Bookie all-jobs export, Detail Bookie ticket scrape, OrbisX (invoices + calendar events + payments), Fieldd (jobs + invoices + quotes + card payments), Jobber invoice report, Detail Pilot bookings export, TintWiz projects export, and a hand-built jobs worksheet (First/Last Name, Vehicle, Service, Date, Start Time, Price or Deposit Paid + Balance Due). Send the file to Josh to get the format added.');
       return;
     }
     rawObjRows=raw.slice(1).map(r=>{let o={};headerRow.forEach((h,i)=>{o[cl(h)]=r[i]||'';});return o;})
@@ -8225,11 +8462,11 @@ function processRaw(raw, filename){
       showError('This jobs export has no Line Items / amount columns, so jobs can\'t be recreated from it. You can still drop it in the customers box to extract the customer list.');
       return;
     }
-    jobsData=isDP?convertDetailPilot(rawObjRows):(isJobber?convertJobberInvoices(rawObjRows):(isWorksheet?convertJobsWorksheet(rawObjRows):(isFieldd?convertFielddJobs(rawObjRows):(isAgenda?convertAgendaJobs(rawObjRows):(isHCP?convertHCPJobs(rawObjRows):(isTicket?convertDBTickets(rawObjRows):(isDB?convertDetailBookieJobs(rawObjRows):parseJobsExport(rawObjRows))))))));
+    jobsData=isTWP?convertTintWizProjects(rawObjRows):isDP?convertDetailPilot(rawObjRows):(isJobber?convertJobberInvoices(rawObjRows):(isWorksheet?convertJobsWorksheet(rawObjRows):(isFieldd?convertFielddJobs(rawObjRows):(isAgenda?convertAgendaJobs(rawObjRows):(isHCP?convertHCPJobs(rawObjRows):(isTicket?convertDBTickets(rawObjRows):(isDB?convertDetailBookieJobs(rawObjRows):parseJobsExport(rawObjRows))))))));
     if(!jobsData.length){ showError('No jobs found in this file.'); return; }
     currentKind='jobs';
     convertedRows=jobsPreviewRows(jobsData);
-    sourcePlatformName=isDP?'Detail Pilot bookings':(isJobber?'Jobber invoices':(isWorksheet?'Jobs worksheet':(isFieldd?'Fieldd jobs':(isAgenda?'Google Calendar + Square agenda':(isHCP?'Housecall Pro jobs':(isTicket?'Detail Bookie ticket scrape':(isDB?'Detail Bookie jobs':'Jobs export')))))));
+    sourcePlatformName=isTWP?'TintWiz projects':isDP?'Detail Pilot bookings':(isJobber?'Jobber invoices':(isWorksheet?'Jobs worksheet':(isFieldd?'Fieldd jobs':(isAgenda?'Google Calendar + Square agenda':(isHCP?'Housecall Pro jobs':(isTicket?'Detail Bookie ticket scrape':(isDB?'Detail Bookie jobs':'Jobs export')))))));
     showOriginName();
     const paidCents=jobsData.reduce((s,j)=>s+j.paid,0);
     showDetected(sourcePlatformName, jobsData.length, 0);
@@ -8251,6 +8488,30 @@ function processRaw(raw, filename){
       if(ws.noCustomer) bits.push(L(ws.noCustomer)+' row(s) had no customer name and were skipped');
       if(ws.noService) bits.push(L(ws.noService)+' row(s) had no service and were skipped');
       if(ws.noDate) bits.push(L(ws.noDate)+' row(s) had no readable date');
+      document.getElementById('detStats').textContent=bits.join(' \u00b7 ');
+    }
+    const tw=jobsData._tintwiz;
+    if(tw){
+      const L=n=>n.toLocaleString(), S=n=>n===1?'':'s';
+      const bits=[L(jobsData.length)+' jobs from '+L(tw.rows)+' TintWiz project'+S(tw.rows)];
+      bits.push(L(tw.completed)+' completed, '+L(tw.scheduled)+' upcoming, '+L(tw.quotes)+' open quote'+S(tw.quotes)+(tw.cancelled?', '+L(tw.cancelled)+' cancelled':''));
+      bits.push(fmtPrice(tw.subtotalCents/100)+' of work, '+fmtPrice(tw.paidCents/100)+' recorded paid');
+      bits.push('one price per project \u2014 '+L(tw.lines)+' line'+S(tw.lines)+' across '+L(tw.svcNames)+' service names share each total evenly, all landing in Imported');
+      if(tw.staleScheduled) bits.push(L(tw.staleScheduled)+' still said scheduled but the date had passed \u2014 imported as completed and UNPAID ('+fmtPrice(tw.staleScheduledCents/100)+'; a payment cannot be removed once recorded, so mark the ones that were paid)');
+      if(tw.unpaidDone-tw.staleScheduled>0) bits.push(L(tw.unpaidDone-tw.staleScheduled)+' other finished job'+S(tw.unpaidDone-tw.staleScheduled)+' with no payment recorded ('+fmtPrice((tw.unpaidDoneCents-tw.staleScheduledCents)/100)+')');
+      if(tw.partial) bits.push(L(tw.partial)+' invoice'+S(tw.partial)+' marked PARTIAL with no amount in the export \u2014 imported UNPAID, add what was collected');
+      if(tw.paidStatusOnly) bits.push(L(tw.paidStatusOnly)+' marked Paid in Full while the invoice was not \u2014 imported as paid, noted on the job');
+      if(tw.moneyDiffer) bits.push(L(tw.moneyDiffer)+' where the project price and the invoice disagreed ('+fmtPrice(tw.moneyDifferCents/100)+' of difference) \u2014 a sent invoice wins, a draft does not, noted on each job');
+      bits.push('ALL-DAY: TintWiz writes appointment times several hours early, so every job is on its date with no time'+(tw.scheduled?' \u2014 confirm the time on the '+L(tw.scheduled)+' upcoming':''));
+      if(tw.shades) bits.push(L(tw.shades)+' job'+S(tw.shades)+' carry film shades, kept in the job notes rather than the service name');
+      if(tw.datedByCreated) bits.push(L(tw.datedByCreated)+' finished with no install date \u2014 dated by when the project was created');
+      if(tw.zeroMoney) bits.push(L(tw.zeroMoney)+' carried no price (warranty, follow-up) \u2014 imported at zero');
+      if(tw.noServiceNames) bits.push(L(tw.noServiceNames)+' had a price but no service \u2014 imported as \u201cImported service\u201d');
+      if(tw.leadsEmpty) bits.push(L(tw.leadsEmpty)+' lead'+S(tw.leadsEmpty)+' with no service and no price were skipped \u2014 their contacts belong in the customer import');
+      if(tw.mobile) bits.push(L(tw.mobile)+' mobile with an address');
+      if(tw.unknownStage) bits.push(L(tw.unknownStage)+' in a TintWiz stage this tool has not seen \u2014 decided by date');
+      if(tw.noDate) bits.push(L(tw.noDate)+' had no readable date');
+      if(tw.noCustomer) bits.push(L(tw.noCustomer)+' row'+S(tw.noCustomer)+' had no contact name and were skipped');
       document.getElementById('detStats').textContent=bits.join(' \u00b7 ');
     }
     const dp=jobsData._detailpilot;
@@ -8324,7 +8585,12 @@ function processRaw(raw, filename){
       return;
     }
     const ag=jobsData._agenda;
-    document.getElementById('detStats').textContent=ag
+    // The worksheet, Detail Pilot, Jobber and TintWiz blocks above have each
+    // already written a full account of the file - what was left unpaid and
+    // why, what was skipped. This one-line summary used to be assigned
+    // unconditionally and replaced every one of them, so those warnings were
+    // computed and never seen.
+    if(!(ws||dp||jb||tw)) document.getElementById('detStats').textContent=ag
       ? (jobsData.length.toLocaleString()+' scheduled jobs \u00b7 '+ag.d90.toLocaleString()+
          ' in the next 90 days \u00b7 '+ag.beyond.toLocaleString()+' more than a year out \u00b7 '+
          ag.tagged.toLocaleString()+' marked as the last of a repeating series'+

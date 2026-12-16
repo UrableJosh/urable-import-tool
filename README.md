@@ -61,7 +61,9 @@ After either, wait 60–90s, then verify with a cache-busted URL
   together — and price sheets made of small tables stacked under their own
   titles (PPF / Ceramic / Tint / Detailing, vehicles on one side).
 - **Jobs:** Urable jobs export, Detail Bookie all-jobs export, Detail Bookie
-  tickets.
+  tickets, TintWiz projects export (`wiz_projects_….csv` — one price per
+  project, imported all-day because the export's appointment times are
+  shifted).
 
 ## Exports
 CSV output is clamped to the template's used range — exactly 13 columns for
