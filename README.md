@@ -63,7 +63,12 @@ After either, wait 60–90s, then verify with a cache-busted URL
 - **Jobs:** Urable jobs export, Detail Bookie all-jobs export, Detail Bookie
   tickets, TintWiz projects export (`wiz_projects_….csv` — one price per
   project, imported all-day because the export's appointment times are
-  shifted).
+  shifted), Square Appointments history export (`location_type … client_name …
+  appointment_id` — a calendar with **no prices**: every job imports at $0.00
+  with nothing recorded as paid; variations, staff and notes go into the job
+  notes; the vehicle is read from the first line of the business note where it
+  plainly is one; times are read in the shop's time zone, worked out from the
+  client phone numbers for Canadian shops and named on screen).
 
 ## Exports
 CSV output is clamped to the template's used range — exactly 13 columns for

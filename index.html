@@ -169,6 +169,7 @@ tbody tr:last-child td{border-bottom:none}
         <span class="platform-tag">Google Calendar + Square</span>
         <span class="platform-tag">Detail Bookie</span>
         <span class="platform-tag">TintWiz projects</span>
+        <span class="platform-tag">Square Appointments</span>
         <span class="platform-tag any">More formats coming</span>
       </div>
     </div>
@@ -2578,7 +2579,7 @@ function cleanPrice(v){
 }
 // Price format for the CSV output. Urable's importer recognizes $-formatted
 // values; flip PRICE_DOLLAR to false to emit plain numbers instead.
-const BUILD='2026-12-16a tintwiz-projects';
+const BUILD='2026-12-17a square-appointments';
 const PRICE_DOLLAR=true;
 
 // A job line can carry its own amount, independent of the catalog entry's price
@@ -6119,6 +6120,305 @@ function convertDetailPilot(data){
   return jobs;
 }
 
+// ─── Square Appointments history ────────────────────────────────────────────
+// Sindicate Auto Salon's "Appt History 2022-2026.csv" is what Square
+// Appointments exports: one row per booking, 3,398 of them, with who, when,
+// which staff, and the services booked. It is a calendar, not a ledger -
+// THERE IS NO PRICE IN IT. Not a total, not a per-service figure, not whether
+// anything was paid. Every job from this file is therefore $0.00, and the
+// screen says so before anything else. What the shop charged lives in
+// Square's sales reports, which are a different export.
+//
+// Three columns need reading rather than copying:
+//
+//  - "service" and "variation" are two comma-joined lists meant to pair up
+//    by position, and both use commas inside a single entry. Service names
+//    keep theirs in brackets - "2 Window Tint / Standard Fronts (Car, SUV,
+//    Truck)" - so the list is cut only at commas outside brackets. Variations
+//    do not: "Cars, Trucks, Compact SUV" is ONE variation, and on 220 rows the
+//    two lists come out different lengths. The 2,366 rows that book a single
+//    service say what each service's variations really are; those are learned
+//    first and used to find where one variation ends on the rows that book
+//    several. Where that still does not settle it, the services are kept and
+//    the variation cell goes into the notes whole.
+//  - The variation is the film or the vehicle size ("SunTek Carbon", "Large
+//    Vehicle (Trucks, Full Size SUV)"). With every amount at zero a service
+//    has one price point, so the variation cannot ride on the price point the
+//    way it does for priced exports - it is written into the job notes.
+//  - There is no vehicle column. Staff type it as the first line of the
+//    business note - "2024 F150", "22 Sierra", "Mazda CX5" - about a third of
+//    the time. That line is taken as the vehicle only when it opens with a
+//    model year or names a make; "Lower bumper" and "Don't clean steering
+//    wheel" are notes. The note itself is kept in full either way.
+//
+// Times. Square writes the shop's own wall-clock time with no zone on it -
+// "07-19-2022 08:30:00 AM" is half past eight where the shop is. Reading that
+// as the time on whichever computer runs the import moves every appointment
+// by the difference: this shop is in Alberta, so an import run from the US
+// east coast would put 3,398 appointments two hours early, and a re-run does
+// not move a job that already exists. So the shop's zone is worked out from
+// its clients' phone numbers where that is unambiguous (here 87% are Alberta
+// area codes) and the times are read in that zone. Where the phone numbers
+// do not settle it the computer's own zone is used. Either way the screen
+// names the zone that was used, before anything is imported.
+function sqaKind(headerRow){
+  const h=(headerRow||[]).map(x=>cl(x).replace(/^\ufeff/,'').toLowerCase());
+  const has=n=>h.includes(n);
+  return (has('appointment_id')&&has('client_name')&&has('service')&&has('variation')&&
+          has('start')&&has('status'))?'appointments':'';
+}
+// Cut at commas that are not inside brackets.
+function sqaSplit(v){
+  const out=[]; let depth=0, cur='';
+  for(const ch of String(v==null?'':v)){
+    if(ch==='(') depth++;
+    else if(ch===')') depth=Math.max(0,depth-1);
+    if(ch===','&&depth===0){ if(cl(cur)) out.push(cl(cur).replace(/\s+/g,' ')); cur=''; }
+    else cur+=ch;
+  }
+  if(cl(cur)) out.push(cl(cur).replace(/\s+/g,' '));
+  return out;
+}
+function sqaVarNorm(v){ return cl(v).replace(/\s*,\s*/g,', ').replace(/\s+/g,' '); }
+// Canadian area codes by the zone the province keeps. Only provinces where
+// one zone covers practically everyone; Ontario's 807 (which straddles two)
+// and the territories are left out, and so is the whole United States, where
+// an area code says too little. No match means the computer's zone is used.
+const SQA_AREA_ZONES={
+  'America/Edmonton':['403','587','780','825','368'],
+  'America/Vancouver':['236','250','604','672','778'],
+  'America/Regina':['306','639','474'],
+  'America/Winnipeg':['204','431','584'],
+  'America/Toronto':['226','249','289','343','365','416','437','519','548','613','647','683','705','742','753','905',
+                     '263','354','367','418','438','450','468','514','579','581','819','873'],
+  'America/Halifax':['902','782'],
+  'America/Moncton':['506','428'],
+  'America/St_Johns':['709','879']
+};
+const SQA_ZONE_NAMES={'America/Edmonton':'Mountain Time (Alberta)','America/Vancouver':'Pacific Time (British Columbia)',
+  'America/Regina':'Saskatchewan time','America/Winnipeg':'Central Time (Manitoba)','America/Toronto':'Eastern Time (Ontario / Quebec)',
+  'America/Halifax':'Atlantic Time','America/Moncton':'Atlantic Time (New Brunswick)','America/St_Johns':'Newfoundland Time'};
+// -> {zone, share, n} when one zone holds at least 70% of 20+ phone numbers.
+function sqaGuessZone(data){
+  const byArea={}; for(const z of Object.keys(SQA_AREA_ZONES)) for(const a of SQA_AREA_ZONES[z]) byArea[a]=z;
+  const tally={}; let n=0;
+  for(const r of data){
+    const d=usPhone(r['client_phone']); if(d.length!==10) continue;
+    n++; const z=byArea[d.slice(0,3)]; if(z) tally[z]=(tally[z]||0)+1;
+  }
+  let best='', bestN=0;
+  for(const z of Object.keys(tally)) if(tally[z]>bestN){ best=z; bestN=tally[z]; }
+  if(n<20||bestN/n<0.7) return null;
+  try{ new Intl.DateTimeFormat('en-US',{timeZone:best}); }catch(_){ return null; }
+  return {zone:best, share:bestN/n, n:n};
+}
+const SQA_FMT={};
+// The instant at which the clocks in `zone` read y-mo-d hh:mi.
+function sqaZoned(y,mo,d,hh,mi,zone){
+  const f=SQA_FMT[zone]||(SQA_FMT[zone]=new Intl.DateTimeFormat('en-US',{timeZone:zone,hourCycle:'h23',
+    year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric'}));
+  const want=Date.UTC(y,mo,d,hh,mi);
+  let t=want;
+  for(let i=0;i<3;i++){
+    const p={}; for(const x of f.formatToParts(new Date(t))) p[x.type]=+x.value;
+    const shown=Date.UTC(p.year,p.month-1,p.day,p.hour%24,p.minute);
+    if(shown===want) break;
+    t-=shown-want;
+  }
+  return t;
+}
+// "07-19-2022 08:30:00 AM" -> ms, read in `zone` (or this computer's zone).
+function sqaWhen(v,zone){
+  const m=/^(\d{1,2})-(\d{1,2})-(\d{4})\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?$/i.exec(cl(v));
+  if(!m) return null;
+  let hh=+m[4];
+  if(m[6]){ const pm=/pm/i.test(m[6]); if(pm&&hh<12) hh+=12; if(!pm&&hh===12) hh=0; }
+  if(+m[1]<1||+m[1]>12||+m[2]<1||+m[2]>31||hh>23) return null;
+  let t;
+  if(zone){ try{ t=sqaZoned(+m[3],+m[1]-1,+m[2],hh,+m[5],zone); }catch(_){ t=NaN; } }
+  else t=new Date(+m[3],+m[1]-1,+m[2],hh,+m[5],0,0).getTime();
+  return isNaN(t)?null:t;
+}
+const SQA_MAKES=/\b(acura|audi|bmw|buick|cadillac|chevy|chev|chevrolet|chrysler|dodge|ram|ford|gmc|honda|hyundai|infinit[iy]|jeep|kia|lexus|lincoln|mazda|mercedes|benz|mini|mitsubishi|nissan|porsche|subaru|tesla|toyota|volkswagen|vw|volvo|rivian|jaguar|land ?rover|range ?rover|genesis|suzuki|4runner|jetta|corolla|rav4|highlander|tacoma|tundra|telluride|murano|cherokee|gladiator|f-?[1-5]50|raptor|silverado|sierra|camry|civic|accord|durango|yukon|tahoe|suburban|escalade|denali|bronco|mustang|explorer|escape|ranger|maverick|expedition|colorado|canyon|equinox|traverse|camaro|corvette|charger|challenger|wrangler|rogue|pathfinder|frontier|titan|pilot|odyssey|sienna|sequoia|outback|forester|wrx|tucson|santa fe|palisade|golf|tiguan|super ?duty|navigator|kenworth|peterbilt|harley|can-?am)\b/i;
+// Words that mean the line is about the work or the booking, not the car.
+const SQA_NOT_VEHICLE=/\b(percent|fronts?|rears?|windows?|windshields?|sunroof|hoods?|fenders?|bumpers?|doors?|flares?|mirrors?|wheels?|seats?|floors?|dash|leather|interior|exterior|tint|ppf|film|ceramic|coating|polish|shampoo|wash|detail|recoat|removal|remove|replace(?:ment)?|install(?:ing|ed)?|warranty|invoice|parts?|quote[ds]?|cash|paying|paid|deposit|charge|call|text|pics?|drop(?:ping)?|pick(?:ing)?|has|was|with|then|and|or|for|from|new|his|her|their|son|wife|min(?:ute)?s?|hours?|hrs?|years?|yr|weeks?|days?|months?|inch|[ap]m|jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec|mon|tues?|wed(?:nesday)?|thur?s?(?:day)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|wants?|just|leaving|weekend|back|shield|exoshield|topper|meat)\b|[$%&\/"#@:;()?!\u00a1]/i;
+// First line of a note -> a vehicle name, or ''. Deliberately narrow: a
+// wrong guess becomes a vehicle on a customer's record, a missed one only
+// leaves the job on the placeholder with the note still attached.
+function sqaVehicle(note){
+  let line='';
+  for(const l of String(note==null?'':note).split(/\r?\n/)){ if(cl(l)){ line=cl(l); break; } }
+  if(!line) return '';
+  line=cl(line.split(/\.\s/)[0]).replace(/[.,]+$/,'').replace(/\s+/g,' ');
+  const words=line?line.split(' ').length:0;
+  if(!line||line.length>40||SQA_NOT_VEHICLE.test(line)) return '';
+  // "2024 F150", "2018Colorado"
+  if(/^(19[5-9]\d|20[0-2]\d)\s*[A-Za-z]/.test(line)) return words<=5?line.replace(/^(\d{4})(?=[A-Za-z])/,'$1 '):'';
+  // "22 Sierra", "'69 Camaro" - a two-digit year this side of 2030 or after 1959
+  const y2=/^'?(\d{2})\s+(?=[A-Za-z])/.exec(line);
+  if(y2){
+    const y=+y2[1];
+    if(words<=5&&(y<=29||y>=60)) return (y<=29?'20':'19')+y2[1]+' '+line.slice(y2[0].length);
+    return '';
+  }
+  // No year: only a short line that opens with a make or model ("Mazda CX5",
+  // "1500 gmc"), so "New charger" and "Dave big guy auto Mazda" stay notes.
+  if(words>3) return '';
+  const lead=line.replace(/^[1-5]500\s+/i,'');
+  const m=SQA_MAKES.exec(lead);
+  return (m&&m.index===0)?line:'';
+}
+// Pair a row's services with its variations. Returns an array the length of
+// `svcs`, or null when the two lists cannot be lined up with confidence.
+function sqaAlign(svcs, vars, known, anyVar){
+  const n=svcs.length, m=vars.length;
+  if(m===n) return vars.slice();
+  if(m<n||n===0) return null;
+  // best[i][j]: best score placing the first j tokens on the first i services
+  const NEG=-1e9, best=[], cut=[];
+  for(let i=0;i<=n;i++){ best.push(new Array(m+1).fill(NEG)); cut.push(new Array(m+1).fill(-1)); }
+  best[0][0]=0;
+  for(let i=1;i<=n;i++){
+    const mine=known[svcs[i-1].toLowerCase()]||{};
+    for(let j=i;j<=m-(n-i);j++){
+      for(let k=i-1;k<j;k++){
+        if(best[i-1][k]===NEG) continue;
+        const piece=vars.slice(k,j).join(', ');
+        const sc=mine[piece.toLowerCase()]?3:(anyVar[piece.toLowerCase()]?1:NEG);
+        if(sc===NEG) continue;
+        if(best[i-1][k]+sc>best[i][j]){ best[i][j]=best[i-1][k]+sc; cut[i][j]=k; }
+      }
+    }
+  }
+  if(best[n][m]===NEG) return null;
+  const out=new Array(n); let j=m;
+  for(let i=n;i>=1;i--){ const k=cut[i][j]; out[i-1]=vars.slice(k,j).join(', '); j=k; }
+  return out;
+}
+const SQA_STATUS={
+  'accepted':'ok','pending':'pending',
+  'cancelled_by_seller':'cancel','cancelled_by_buyer':'cancel','canceled_by_seller':'cancel','canceled_by_buyer':'cancel',
+  'no_show':'noshow','declined':'declined'
+};
+function convertSquareAppointments(data){
+  const st={rows:0,noCustomer:0,completed:0,scheduled:0,canceled:0,noShow:0,declined:0,cancelSeller:0,cancelBuyer:0,
+            pendingPast:0,unknownStatus:0,noDate:0,vehicles:0,varAligned:0,varUnaligned:0,varRows:0,
+            lines:0,svcNames:0,staff:0,first:null,last:null,customers:0,zone:'',zoneShare:0,zoneFrom:'',nameMarks:0,multiDay:0};
+  // What each service's variations are, from rows that leave no doubt.
+  const known={}, anyVar={};
+  const learn=(svc,v)=>{ const k=svc.toLowerCase(); (known[k]=known[k]||{})[v.toLowerCase()]=1; anyVar[v.toLowerCase()]=1; };
+  for(const r of data){
+    const s=sqaSplit(r['service']);
+    if(s.length===1&&cl(r['variation'])) learn(s[0],sqaVarNorm(r['variation']));
+  }
+  for(const r of data){
+    const s=sqaSplit(r['service']), v=sqaSplit(r['variation']);
+    if(s.length>1&&s.length===v.length) s.forEach((x,i)=>learn(x,v[i]));
+  }
+  const guess=sqaGuessZone(data);
+  const zone=guess?guess.zone:'';
+  if(guess){ st.zone=guess.zone; st.zoneShare=guess.share; st.zoneFrom='phones'; }
+  else { try{ st.zone=Intl.DateTimeFormat().resolvedOptions().timeZone||''; }catch(_){ st.zone=''; } st.zoneFrom='computer'; }
+  const jobs=[], seenSvc={}, seenCust={};
+  const now=Date.now();
+  for(const r of data){
+    st.rows++;
+    const name=cl(r['client_name']).replace(/\s+/g,' ');
+    if(!name){ st.noCustomer++; continue; }
+    if(/#/.test(name)) st.nameMarks++;
+    const svcs=sqaSplit(r['service']);
+    if(!svcs.length) svcs.push('Imported service');
+    const vars=sqaSplit(r['variation']);
+    // No variation at all is not a mismatch - there is simply nothing to pair.
+    const pairs=vars.length?sqaAlign(svcs,vars,known,anyVar):svcs.map(()=>'');
+    const plain=(v,svc)=>!v||/^regular$/i.test(v)||v.toLowerCase()===svc.toLowerCase();
+    let sizes=svcs.map(()=>''), varNote='';
+    if(pairs){
+      sizes=pairs.map((v,i)=>plain(v,svcs[i])?'':v);
+      const bits=svcs.map((s,i)=>sizes[i]?s+' \u2014 '+sizes[i]:'').filter(Boolean);
+      if(bits.length){ varNote='Booked as: '+bits.join('; '); st.varRows++; }
+      if(vars.length!==svcs.length) st.varAligned++;
+    } else {
+      st.varUnaligned++;
+      if(cl(r['variation'])) varNote='Square variations (could not be matched to the services one for one): '+sqaVarNorm(r['variation']);
+    }
+    for(const s of svcs){ const k=s.toLowerCase(); if(!seenSvc[k]){ seenSvc[k]=1; st.svcNames++; } }
+    st.lines+=svcs.length;
+
+    const start=sqaWhen(r['start'],zone); let end=sqaWhen(r['end'],zone);
+    if(start===null) st.noDate++;
+    if(end===null||(start!==null&&end<start)) end=start;
+    if(start!==null&&end-start>=24*3600*1000) st.multiDay++;
+    if(start!==null){ if(st.first===null||start<st.first) st.first=start; if(st.last===null||start>st.last) st.last=start; }
+
+    const raw=cl(r['status']), kind=SQA_STATUS[raw.toLowerCase()];
+    let status; const np=[];
+    if(kind==='cancel'){
+      status='canceled'; st.canceled++;
+      if(/buyer/i.test(raw)){ st.cancelBuyer++; np.push('Cancelled by the client in Square'); }
+      else { st.cancelSeller++; np.push('Cancelled by the shop in Square'); }
+    } else if(kind==='noshow'){ status='canceled'; st.canceled++; st.noShow++; np.push('NO-SHOW in Square'); }
+    else if(kind==='declined'){ status='canceled'; st.canceled++; st.declined++; np.push('Booking request declined in Square'); }
+    else if(kind==='pending'&&start!==null&&start<now){
+      // A request nobody accepted, for a day that has gone: it did not happen.
+      status='canceled'; st.canceled++; st.pendingPast++; np.push('Still "pending" in Square after the date passed \u2014 never accepted');
+    } else {
+      if(!kind){ st.unknownStatus++; if(raw) np.push('Square status: '+raw); }
+      if(start!==null&&start>=now){
+        status='scheduled'; st.scheduled++;
+        if(kind==='pending') np.push('Still PENDING in Square \u2014 not yet accepted');
+      } else { status='completed'; st.completed++; }
+    }
+
+    const biz=String(r['note_from_business']==null?'':r['note_from_business']);
+    const cli=String(r['note_from_client']==null?'':r['note_from_client']);
+    // "2024 Ram 3500 - 3C63R3JL6PG629742": a VIN typed after the vehicle
+    const VIN=/\s*[-\u2013,]?\s*\b([A-HJ-NPR-Z0-9]{17})\b\s*$/i;
+    const firstLine=t=>{ for(const l of t.split(/\r?\n/)){ if(cl(l)) return cl(l); } return ''; };
+    let vin='', veh='';
+    for(const src of [biz,cli]){
+      let l=firstLine(src); const m=VIN.exec(l);
+      if(m&&/\d/.test(m[1])&&/[A-Z]/i.test(m[1])) l=cl(l.slice(0,m.index));
+      const v=sqaVehicle(l);
+      if(v){ veh=v; if(m&&/\d/.test(m[1])&&/[A-Z]/i.test(m[1])) vin=m[1].toUpperCase(); break; }
+    }
+    if(veh) st.vehicles++;
+    const flat=t=>cl(t.replace(/\s*\r?\n\s*/g,' / ')).replace(/(?:\s*\/\s*)+$/,'');
+    if(cl(biz)) np.push(flat(biz));
+    if(cl(cli)) np.push('Client wrote: '+flat(cli));
+    if(varNote) np.push(varNote);
+    if(cl(r['staff'])){ np.push('Staff: '+cl(r['staff'])); st.staff++; }
+    if(/^buyer$/i.test(cl(r['creator_type']))) np.push('Booked online by the client');
+    np.push('No price in the Square appointments export \u2014 imported at $0.00');
+
+    const phone=usPhone(r['client_phone']);
+    const ck=name.toLowerCase()+'|'+phone;
+    if(!seenCust[ck]){ seenCust[ck]=1; st.customers++; }
+    const n=svcs.length, id=cl(r['appointment_id']);
+    jobs.push({
+      // Square's own appointment id: the re-run key.
+      num:id, srcRef:id?'Square appointment '+id:'', status:status,
+      type:'shop',
+      title:svcs[0]+(n>1?' +'+(n-1)+' more':''),
+      customer:{ name:name, email:cleanEmail(r['client_email']), phone:phone,
+        a1:'',a2:'',city:'',state:'',zip:'',country:'' },
+      vehicles:veh?[veh]:[], vehiclesRaw:veh, vins:(veh&&vin)?[vin]:[], plates:[],
+      itemType:'automotive',
+      completedAt:(status==='completed')?(end||start):null,
+      updatedAt:start,
+      lineItems:svcs, lineCats:svcs.map(()=>'Imported'), lineSizes:svcs.map(()=>''),
+      subtotal:0, perLineCents:0, firstLineCents:0,
+      adjustments:[],
+      start:start, end:end, dropOff:start, allDay:false,
+      taxed:false, notes:np.join(' | ').slice(0,1900),
+      total:0, paid:0
+    });
+  }
+  jobs._squareappt=st;
+  jobs._ownCategories=false;
+  return jobs;
+}
+
 // ─── TintWiz projects export ────────────────────────────────────────────────
 // EMRLD Autostyling's history came out of TintWiz as "wiz_projects_….csv":
 // one row per project, 39 columns, the whole pipeline in one file - leads
@@ -8369,6 +8669,12 @@ function processRaw(raw, filename){
   raw=qbcShape(raw);
   // A price menu typed into a sheet has no header row to find, so it has to be
   // recognised before any of the header logic below gets a turn at it.
+  // An appointment history is long free text with the odd dollar figure in a
+  // note, which is enough to pass for a hand-typed price menu. It is not one.
+  if(expectedKind==='products'&&raw&&raw.length&&sqaKind(raw[0])){
+    showError('That is a Square Appointments history export \u2014 appointments, not a price list. Drop it in the Jobs box instead.');
+    return;
+  }
   if(expectedKind==='products'&&pkgCardSheet(raw)) return processCardSheets([{name:filename,raw}]);
   // Same for a sheet of small price tables stacked under their own titles.
   if(expectedKind==='products'&&pgridSheet(raw)) return processPriceGrid([{name:filename,raw}]);
@@ -8407,7 +8713,9 @@ function processRaw(raw, filename){
     const isDP=!isJobber&&!!dpKind(headerRow);
     // TintWiz projects export: the whole pipeline, one money figure per project.
     const isTWP=!!twpKind(headerRow);
-    const isWorksheet=!isFieldd&&!isUrable&&!isHCP&&!isDB&&!isTicket&&!isAgenda&&!isJobber&&!isDP&&!isTWP&&!!jwKind(headerRow);
+    // Square Appointments history: a calendar with no prices in it at all.
+    const isSQA=!isTWP&&!!sqaKind(headerRow);
+    const isWorksheet=!isFieldd&&!isUrable&&!isHCP&&!isDB&&!isTicket&&!isAgenda&&!isJobber&&!isDP&&!isTWP&&!isSQA&&!!jwKind(headerRow);
     // One OrbisX file on its own still works, with less in it: invoices alone
     // have no appointment times, the calendar alone has no line-item prices.
     const fk=fdInvKind(headerRow);
@@ -8446,14 +8754,14 @@ function processRaw(raw, filename){
       showError('That is the Fieldd card-payments report. It holds no services, so it cannot make jobs \u2014 drop it together with the Fieldd jobs export (and the invoices and quotes if you have them). It can only say what was collected on jobs that are in the same drop.');
       return;
     }
-    if(!isUrable&&!isDB&&!isTicket&&!isHCP&&!isAgenda&&!isFieldd&&!isWorksheet&&!isJobber&&!isDP&&!isTWP){
+    if(!isUrable&&!isDB&&!isTicket&&!isHCP&&!isAgenda&&!isFieldd&&!isWorksheet&&!isJobber&&!isDP&&!isTWP&&!isSQA){
       // The recurring-series half of an agenda export has the same detail
       // column but no times, so say what it is rather than calling it unknown.
       if(hl.includes('detalle_original')&&hl.includes('proxima_cita_pr')){
         showError('That is the recurring-series file on its own. It has no appointment times, so it cannot make jobs \u2014 drop it together with the appointments file (Agenda_Square_..._citas).');
         return;
       }
-      showError('This does not look like a supported jobs export. Supported: Urable jobs export, Housecall Pro jobs export, Google Calendar + Square agenda (appointments + series together), Detail Bookie all-jobs export, Detail Bookie ticket scrape, OrbisX (invoices + calendar events + payments), Fieldd (jobs + invoices + quotes + card payments), Jobber invoice report, Detail Pilot bookings export, TintWiz projects export, and a hand-built jobs worksheet (First/Last Name, Vehicle, Service, Date, Start Time, Price or Deposit Paid + Balance Due). Send the file to Josh to get the format added.');
+      showError('This does not look like a supported jobs export. Supported: Urable jobs export, Housecall Pro jobs export, Google Calendar + Square agenda (appointments + series together), Detail Bookie all-jobs export, Detail Bookie ticket scrape, OrbisX (invoices + calendar events + payments), Fieldd (jobs + invoices + quotes + card payments), Jobber invoice report, Detail Pilot bookings export, TintWiz projects export, Square Appointments history export, and a hand-built jobs worksheet (First/Last Name, Vehicle, Service, Date, Start Time, Price or Deposit Paid + Balance Due). Send the file to Josh to get the format added.');
       return;
     }
     rawObjRows=raw.slice(1).map(r=>{let o={};headerRow.forEach((h,i)=>{o[cl(h)]=r[i]||'';});return o;})
@@ -8462,11 +8770,11 @@ function processRaw(raw, filename){
       showError('This jobs export has no Line Items / amount columns, so jobs can\'t be recreated from it. You can still drop it in the customers box to extract the customer list.');
       return;
     }
-    jobsData=isTWP?convertTintWizProjects(rawObjRows):isDP?convertDetailPilot(rawObjRows):(isJobber?convertJobberInvoices(rawObjRows):(isWorksheet?convertJobsWorksheet(rawObjRows):(isFieldd?convertFielddJobs(rawObjRows):(isAgenda?convertAgendaJobs(rawObjRows):(isHCP?convertHCPJobs(rawObjRows):(isTicket?convertDBTickets(rawObjRows):(isDB?convertDetailBookieJobs(rawObjRows):parseJobsExport(rawObjRows))))))));
+    jobsData=isSQA?convertSquareAppointments(rawObjRows):isTWP?convertTintWizProjects(rawObjRows):isDP?convertDetailPilot(rawObjRows):(isJobber?convertJobberInvoices(rawObjRows):(isWorksheet?convertJobsWorksheet(rawObjRows):(isFieldd?convertFielddJobs(rawObjRows):(isAgenda?convertAgendaJobs(rawObjRows):(isHCP?convertHCPJobs(rawObjRows):(isTicket?convertDBTickets(rawObjRows):(isDB?convertDetailBookieJobs(rawObjRows):parseJobsExport(rawObjRows))))))));
     if(!jobsData.length){ showError('No jobs found in this file.'); return; }
     currentKind='jobs';
     convertedRows=jobsPreviewRows(jobsData);
-    sourcePlatformName=isTWP?'TintWiz projects':isDP?'Detail Pilot bookings':(isJobber?'Jobber invoices':(isWorksheet?'Jobs worksheet':(isFieldd?'Fieldd jobs':(isAgenda?'Google Calendar + Square agenda':(isHCP?'Housecall Pro jobs':(isTicket?'Detail Bookie ticket scrape':(isDB?'Detail Bookie jobs':'Jobs export')))))));
+    sourcePlatformName=isSQA?'Square Appointments':isTWP?'TintWiz projects':isDP?'Detail Pilot bookings':(isJobber?'Jobber invoices':(isWorksheet?'Jobs worksheet':(isFieldd?'Fieldd jobs':(isAgenda?'Google Calendar + Square agenda':(isHCP?'Housecall Pro jobs':(isTicket?'Detail Bookie ticket scrape':(isDB?'Detail Bookie jobs':'Jobs export')))))));
     showOriginName();
     const paidCents=jobsData.reduce((s,j)=>s+j.paid,0);
     showDetected(sourcePlatformName, jobsData.length, 0);
@@ -8488,6 +8796,30 @@ function processRaw(raw, filename){
       if(ws.noCustomer) bits.push(L(ws.noCustomer)+' row(s) had no customer name and were skipped');
       if(ws.noService) bits.push(L(ws.noService)+' row(s) had no service and were skipped');
       if(ws.noDate) bits.push(L(ws.noDate)+' row(s) had no readable date');
+      document.getElementById('detStats').textContent=bits.join(' \u00b7 ');
+    }
+    const sq=jobsData._squareappt;
+    if(sq){
+      const L=n=>n.toLocaleString(), S=n=>n===1?'':'s';
+      const D=t=>new Date(t).toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric',timeZone:(sq.zoneFrom==='phones'?sq.zone:undefined)});
+      const bits=['NO PRICES: a Square appointments export is a calendar \u2014 it has no totals and no payments, so every job imports at $0.00 and nothing is recorded as paid'];
+      bits.push(L(jobsData.length)+' jobs from '+L(sq.rows)+' appointment'+S(sq.rows)+(sq.first!==null?' ('+D(sq.first)+' \u2013 '+D(sq.last)+')':''));
+      bits.push(L(sq.completed)+' completed, '+L(sq.scheduled)+' upcoming, '+L(sq.canceled)+' imported as canceled'+
+        (sq.canceled?' ('+[sq.cancelSeller?L(sq.cancelSeller)+' cancelled by the shop':'',sq.cancelBuyer?L(sq.cancelBuyer)+' by the client':'',
+          sq.noShow?L(sq.noShow)+' no-show'+S(sq.noShow):'',sq.declined?L(sq.declined)+' declined':'',
+          sq.pendingPast?L(sq.pendingPast)+' never accepted':''].filter(Boolean).join(', ')+')':''));
+      bits.push(L(sq.customers)+' client'+S(sq.customers)+' \u00b7 '+L(sq.lines)+' line'+S(sq.lines)+' across '+L(sq.svcNames)+' service names, all landing in Imported at $0.00');
+      bits.push(sq.zoneFrom==='phones'
+        ? 'TIMES read as '+(SQA_ZONE_NAMES[sq.zone]||sq.zone)+' \u2014 worked out from the client phone numbers ('+Math.round(sq.zoneShare*100)+'% are in that zone). If the shop is somewhere else, stop and tell Josh'
+        : 'TIMES read in this computer\u2019s time zone'+(sq.zone?' ('+sq.zone+')':'')+' \u2014 the phone numbers do not say where the shop is. If the shop keeps a different zone, every appointment will be off by the difference: stop and tell Josh');
+      bits.push(L(sq.vehicles)+' have a vehicle, read from the first line of the note; the other '+L(jobsData.length-sq.vehicles)+' go on the placeholder vehicle');
+      if(sq.varRows) bits.push(L(sq.varRows)+' carry a Square variation (film or vehicle size), kept in the job notes');
+      if(sq.varUnaligned) bits.push(L(sq.varUnaligned)+' where the variations could not be matched to the services one for one \u2014 kept whole in the notes');
+      if(sq.multiDay) bits.push(L(sq.multiDay)+' run a day or longer');
+      if(sq.nameMarks) bits.push(L(sq.nameMarks)+' client name'+S(sq.nameMarks)+' carry # marks, kept as typed');
+      if(sq.unknownStatus) bits.push(L(sq.unknownStatus)+' in a Square status this tool has not seen \u2014 decided by date');
+      if(sq.noDate) bits.push(L(sq.noDate)+' had no readable date');
+      if(sq.noCustomer) bits.push(L(sq.noCustomer)+' appointment'+S(sq.noCustomer)+' had no client name and were skipped');
       document.getElementById('detStats').textContent=bits.join(' \u00b7 ');
     }
     const tw=jobsData._tintwiz;
@@ -8590,7 +8922,7 @@ function processRaw(raw, filename){
     // why, what was skipped. This one-line summary used to be assigned
     // unconditionally and replaced every one of them, so those warnings were
     // computed and never seen.
-    if(!(ws||dp||jb||tw)) document.getElementById('detStats').textContent=ag
+    if(!(ws||dp||jb||tw||sq)) document.getElementById('detStats').textContent=ag
       ? (jobsData.length.toLocaleString()+' scheduled jobs \u00b7 '+ag.d90.toLocaleString()+
          ' in the next 90 days \u00b7 '+ag.beyond.toLocaleString()+' more than a year out \u00b7 '+
          ag.tagged.toLocaleString()+' marked as the last of a repeating series'+
